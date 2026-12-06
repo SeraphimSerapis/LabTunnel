@@ -1,6 +1,5 @@
 import Foundation
 
-/// Fields of a tunnel that `add` and `update` can set. Nil means "not specified".
 public struct TunnelFields: Codable, Equatable, Sendable {
     public var name: String?
     public var host: String?
@@ -12,9 +11,11 @@ public struct TunnelFields: Codable, Equatable, Sendable {
     public var useFreePortIfBusy: Bool?
     public var remoteHost: String?
 
-    public init(name: String? = nil, host: String? = nil, remotePort: Int? = nil, localPort: Int? = nil,
-                scheme: String? = nil, group: String? = nil, connectOnLaunch: Bool? = nil,
-                useFreePortIfBusy: Bool? = nil, remoteHost: String? = nil) {
+    public init(
+        name: String? = nil, host: String? = nil, remotePort: Int? = nil, localPort: Int? = nil,
+        scheme: String? = nil, group: String? = nil, connectOnLaunch: Bool? = nil,
+        useFreePortIfBusy: Bool? = nil, remoteHost: String? = nil
+    ) {
         self.name = name
         self.host = host
         self.remotePort = remotePort
@@ -29,23 +30,19 @@ public struct TunnelFields: Codable, Equatable, Sendable {
     public var isEmpty: Bool { self == TunnelFields() }
 }
 
-/// One request line sent to the running app. Commands: ping, list, status, add, update,
-/// remove, connect, disconnect.
 public struct ControlRequest: Codable, Equatable, Sendable {
     public var command: String
-    /// Tunnel names or ids (or unique id prefixes).
     public var targets: [String]
-    /// Restricts list/connect/disconnect/remove to one group.
     public var group: String?
     public var all: Bool
     public var fields: TunnelFields
-    /// For `add`: connect right after creating.
     public var connect: Bool
-    /// Server-side wait timeout in seconds, when supported by a command.
     public var timeout: Double?
 
-    public init(command: String, targets: [String] = [], group: String? = nil, all: Bool = false,
-                fields: TunnelFields = TunnelFields(), connect: Bool = false, timeout: Double? = nil) {
+    public init(
+        command: String, targets: [String] = [], group: String? = nil, all: Bool = false,
+        fields: TunnelFields = TunnelFields(), connect: Bool = false, timeout: Double? = nil
+    ) {
         self.command = command
         self.targets = targets
         self.group = group
@@ -75,32 +72,27 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     public var name: String
     public var host: String
     public var remotePort: Int
-    /// The configured local port. See `activeLocalPort` for the one actually in use.
     public var localPort: Int
     public var scheme: String
     public var group: String
     public var connectOnLaunch: Bool
     public var useFreePortIfBusy: Bool
-    /// idle, connecting, connected, reconnecting or failed.
     public var state: String
     public var error: String?
-    /// Set while the tunnel is active. Differs from `localPort` after a free-port fallback.
     public var activeLocalPort: Int?
-    /// Set while connected and the scheme is http or https.
     public var url: String?
-    /// unknown, listening or notListening. Only meaningful while connected.
     public var remote: String
     public var traffic: TrafficStatus
-    /// Target host when different from 127.0.0.1.
     public var remoteHost: String?
-    /// Elapsed connection time in seconds while connected.
     public var uptimeSeconds: Int?
 
-    public init(id: String, name: String, host: String, remotePort: Int, localPort: Int, scheme: String,
-                group: String, connectOnLaunch: Bool, useFreePortIfBusy: Bool, state: String,
-                error: String? = nil, activeLocalPort: Int? = nil, url: String? = nil,
-                remote: String = "unknown", traffic: TrafficStatus = TrafficStatus(),
-                remoteHost: String? = nil, uptimeSeconds: Int? = nil) {
+    public init(
+        id: String, name: String, host: String, remotePort: Int, localPort: Int, scheme: String,
+        group: String, connectOnLaunch: Bool, useFreePortIfBusy: Bool, state: String,
+        error: String? = nil, activeLocalPort: Int? = nil, url: String? = nil,
+        remote: String = "unknown", traffic: TrafficStatus = TrafficStatus(),
+        remoteHost: String? = nil, uptimeSeconds: Int? = nil
+    ) {
         self.id = id
         self.name = name
         self.host = host
@@ -124,14 +116,15 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
 public struct ControlResponse: Codable, Equatable, Sendable {
     public var ok: Bool
     public var error: String?
-    /// Machine-readable failure reason: usage, invalid, not_found, ambiguous, exists, internal.
     public var code: String?
     public var tunnels: [TunnelStatus]
     public var hosts: [String]?
     public var version: String?
 
-    public init(ok: Bool, error: String? = nil, code: String? = nil, tunnels: [TunnelStatus] = [],
-                hosts: [String]? = nil, version: String? = nil) {
+    public init(
+        ok: Bool, error: String? = nil, code: String? = nil, tunnels: [TunnelStatus] = [],
+        hosts: [String]? = nil, version: String? = nil
+    ) {
         self.ok = ok
         self.error = error
         self.code = code
@@ -151,13 +144,11 @@ public struct ControlResponse: Codable, Equatable, Sendable {
 
 public enum ControlPaths {
     public static var defaultDirectoryURL: URL {
-        FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("LabTunnel", isDirectory: true)
     }
 
-    /// `~/Library/Application Support/LabTunnel/control.sock`. Sockets are limited to 104
-    /// bytes of path, which this stays well under for normal home directories.
+    /// Must stay under the 104-byte `sun_path` limit.
     public static var defaultSocketURL: URL {
         defaultDirectoryURL.appendingPathComponent("control.sock", isDirectory: false)
     }
@@ -167,4 +158,17 @@ public enum ControlPaths {
     }
 
     public static let appBundleIdentifier = "dev.messerschmidt.labtunnel"
+}
+
+public enum ByteFormat {
+    private static let lock = NSLock()
+    private static nonisolated(unsafe) let formatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .binary
+        return f
+    }()
+
+    public static func bytes(_ count: Int) -> String {
+        count < 1024 ? "\(count) B" : lock.withLock { formatter.string(fromByteCount: Int64(count)) }
+    }
 }

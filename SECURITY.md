@@ -2,15 +2,13 @@
 
 ## Report a vulnerability
 
-Report security problems privately through GitHub's [vulnerability reporting form](https://github.com/SeraphimSerapis/LabTunnel/security/advisories/new). Don't open a public issue for them. Include the commit you tested, your macOS version, and steps to reproduce.
-
-Fixes land on `main`. There are no maintained release branches.
+Report security issues privately via GitHub's [vulnerability reporting form](https://github.com/SeraphimSerapis/LabTunnel/security/advisories/new) with the commit, macOS version, and reproduction steps. Do not open public issues for security bugs. Fixes land on `main`.
 
 ## Security model
 
-LabTunnel trusts every process that runs as your macOS user. In practice:
+LabTunnel trusts processes running as your macOS user:
 
-- Tunnels listen on `127.0.0.1` only. Other devices on your network cannot reach them. Loopback ports have no per-user access control, so other user accounts on the same Mac can connect to an open tunnel.
-- The CLI talks to the app through `~/Library/Application Support/LabTunnel/control.sock`, which has mode `0600`. Only your user can connect, but any process running as your user can use it to create and open tunnels to any host your SSH setup reaches.
-- LabTunnel never handles passwords or private keys. `ssh` authenticates with `BatchMode=yes` using your keys, your agent and your `~/.ssh/config`.
-- LabTunnel rejects a host that starts with `-` or contains whitespace, and passes the host to `ssh` after `--`, so a tunnel definition cannot inject `ssh` options. Options in your own `~/.ssh/config`, such as `ProxyCommand`, still apply.
+- Tunnels bind `127.0.0.1` only, blocking network access from other machines (other local macOS users on the same Mac can still reach loopback ports).
+- `control.sock` lives inside a `0700` directory with mode `0600`, allowing any process running as your user to manage tunnels.
+- LabTunnel never stores passwords or private keys; `ssh` runs with `BatchMode=yes` using your `ssh-agent` and `~/.ssh/config`.
+- Validation rejects control characters, newlines, leading `-`, and invalid IPv6/host characters in `host` and `remoteHost`, and passes `host` to `ssh` after `--` to prevent `ssh` option injection.

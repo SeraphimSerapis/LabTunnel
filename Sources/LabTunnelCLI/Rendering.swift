@@ -1,12 +1,7 @@
 import Foundation
 import LabTunnelControl
 
-enum CheckLevel: String, Encodable, Equatable {
-    case ok
-    case warn
-    case fail
-}
-
+enum CheckLevel: String, Encodable, Equatable { case ok, warn, fail }
 struct DoctorCheck: Encodable, Equatable {
     let name: String
     let level: CheckLevel
@@ -25,16 +20,7 @@ struct VersionReport: Encodable, Equatable {
 }
 
 enum Rendering {
-    private static let byteFormatterLock = NSLock()
-    private static nonisolated(unsafe) let byteFormatter: ByteCountFormatter = {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .binary
-        return formatter
-    }()
-
-    static func json(_ response: ControlResponse) -> String {
-        jsonValue(response)
-    }
+    static func json(_ response: ControlResponse) -> String { jsonValue(response) }
 
     static func jsonValue<T: Encodable>(_ value: T) -> String {
         let encoder = JSONEncoder()
@@ -42,113 +28,70 @@ enum Rendering {
         return String(decoding: (try? encoder.encode(value)) ?? Data(), as: UTF8.self)
     }
 
-    static func bytes(_ count: Int) -> String {
-        if count < 1024 { return "\(count) B" }
-        byteFormatterLock.lock()
-        defer { byteFormatterLock.unlock() }
-        return byteFormatter.string(fromByteCount: Int64(count))
-    }
+    static func bytes(_ count: Int) -> String { ByteFormat.bytes(count) }
 
     static func uptime(_ seconds: Int) -> String {
-        let clamped = max(0, seconds)
-        let days = clamped / 86_400
-        let hours = (clamped % 86_400) / 3_600
-        let minutes = (clamped % 3_600) / 60
-        let secs = clamped % 60
-        if days > 0 { return "\(days)d \(hours)h" }
-        if hours > 0 { return "\(hours)h \(minutes)m" }
-        if minutes > 0 { return "\(minutes)m \(secs)s" }
-        return "\(secs)s"
+        let s = max(0, seconds), d = s / 86_400, h = (s % 86_400) / 3_600, m = (s % 3_600) / 60, sec = s % 60
+        if d > 0 { return "\(d)d \(h)h" }
+        if h > 0 { return "\(h)h \(m)m" }
+        if m > 0 { return "\(m)m \(sec)s" }
+        return "\(sec)s"
     }
 
-    static func remoteTarget(_ tunnel: TunnelStatus) -> String {
-        if let remoteHost = tunnel.remoteHost, !remoteHost.isEmpty, remoteHost != "127.0.0.1" {
-            return "\(tunnel.host) -> \(remoteHost):\(tunnel.remotePort)"
-        }
-        return "\(tunnel.host):\(tunnel.remotePort)"
+    static func remoteTarget(_ t: TunnelStatus) -> String {
+        if let rh = t.remoteHost, !rh.isEmpty, rh != "127.0.0.1" { return "\(t.host) -> \(rh):\(t.remotePort)" }
+        return "\(t.host):\(t.remotePort)"
     }
 
-    /// Where the tunnel can be reached right now, or the configured port when it is off.
-    static func local(_ tunnel: TunnelStatus) -> String {
-        "127.0.0.1:\(tunnel.activeLocalPort ?? tunnel.localPort)"
+    static func local(_ t: TunnelStatus) -> String { "127.0.0.1:\(t.activeLocalPort ?? t.localPort)" }
+
+    static func stateText(_ t: TunnelStatus) -> String {
+        if t.state == "connected" && t.remote == "notListening" { return "connected (remote port closed)" }
+        if let error = t.error, t.state == "failed" { return "failed: \(error)" }
+        return t.state
     }
 
-    static func stateText(_ tunnel: TunnelStatus) -> String {
-        if tunnel.state == "connected" && tunnel.remote == "notListening" { return "connected (remote port closed)" }
-        if let error = tunnel.error, tunnel.state == "failed" { return "failed: \(error)" }
-        return tunnel.state
-    }
-
-    /// A left-aligned table, or a hint when empty.
     static func table(_ tunnels: [TunnelStatus]) -> String {
         guard !tunnels.isEmpty else { return "No tunnels." }
         let header = ["NAME", "TARGET", "LOCAL", "TYPE", "GROUP", "STATE"]
-        let rows = tunnels.map {
-            [$0.name, remoteTarget($0), local($0), $0.scheme, $0.group.isEmpty ? "-" : $0.group, stateText($0)]
-        }
-        let widths = header.indices.map { column in ([header] + rows).map { $0[column].count }.max()! }
+        let rows = tunnels.map { [$0.name, remoteTarget($0), local($0), $0.scheme, $0.group.isEmpty ? "-" : $0.group, stateText($0)] }
+        let widths = header.indices.map { col in ([header] + rows).map { $0[col].count }.max()! }
         return ([header] + rows).map { row in
             zip(row, widths).map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }
                 .joined(separator: "  ").trimmingCharacters(in: .whitespaces)
         }.joined(separator: "\n")
     }
 
-    /// Key-value detail for a single tunnel.
-    static func detail(_ tunnel: TunnelStatus) -> String {
+    static func detail(_ t: TunnelStatus) -> String {
         var lines = [
-            "name:      \(tunnel.name)",
-            "id:        \(tunnel.id)",
-            "target:    \(remoteTarget(tunnel))",
-            "local:     \(local(tunnel))",
-            "type:      \(tunnel.scheme)",
-            "group:     \(tunnel.group.isEmpty ? "-" : tunnel.group)",
-            "state:     \(stateText(tunnel))",
+            "name:      \(t.name)", "id:        \(t.id)", "target:    \(remoteTarget(t))",
+            "local:     \(local(t))", "type:      \(t.scheme)", "group:     \(t.group.isEmpty ? "-" : t.group)",
+            "state:     \(stateText(t))",
         ]
-        if let url = tunnel.url { lines.append("url:       \(url)") }
-        if tunnel.state == "connected" {
-            lines.append("remote:    \(tunnel.remote)")
-            if let uptimeSeconds = tunnel.uptimeSeconds {
-                lines.append("uptime:    \(uptime(uptimeSeconds))")
-            }
-            let upText: String
-            let downText: String
-            if tunnel.traffic.upRate >= 1 || tunnel.traffic.downRate >= 1 {
-                upText = "\(bytes(tunnel.traffic.up)) (\(bytes(Int(tunnel.traffic.upRate)))/s)"
-                downText = "\(bytes(tunnel.traffic.down)) (\(bytes(Int(tunnel.traffic.downRate)))/s)"
-            } else {
-                upText = bytes(tunnel.traffic.up)
-                downText = bytes(tunnel.traffic.down)
-            }
-            lines.append("traffic:   up \(upText), down \(downText)")
+        if let url = t.url { lines.append("url:       \(url)") }
+        if t.state == "connected" {
+            lines.append("remote:    \(t.remote)")
+            if let uptimeSeconds = t.uptimeSeconds { lines.append("uptime:    \(uptime(uptimeSeconds))") }
+            let rate = t.traffic.upRate >= 1 || t.traffic.downRate >= 1
+            let up = rate ? "\(bytes(t.traffic.up)) (\(bytes(Int(t.traffic.upRate)))/s)" : bytes(t.traffic.up)
+            let down = rate ? "\(bytes(t.traffic.down)) (\(bytes(Int(t.traffic.downRate)))/s)" : bytes(t.traffic.down)
+            lines.append("traffic:   up \(up), down \(down)")
         }
         return lines.joined(separator: "\n")
     }
 
-    /// One line per tunnel after a change: "added s1ui (host:5173 -> 127.0.0.1:5173)".
-    static func summary(verb: String, _ tunnel: TunnelStatus) -> String {
-        "\(verb) \(tunnel.name) (\(remoteTarget(tunnel)) -> \(local(tunnel)))"
-    }
+    static func summary(verb: String, _ t: TunnelStatus) -> String { "\(verb) \(t.name) (\(remoteTarget(t)) -> \(local(t)))" }
 
-    static func connectResult(_ tunnel: TunnelStatus) -> String {
-        switch tunnel.state {
+    static func connectResult(_ t: TunnelStatus) -> String {
+        switch t.state {
         case "connected":
-            return "connected \(tunnel.name) \(tunnel.url ?? local(tunnel))"
-                + (tunnel.remote == "notListening" ? " (warning: nothing is listening on the remote port)" : "")
-        case "failed":
-            return "failed \(tunnel.name): \(tunnel.error ?? "unknown error")"
-        default:
-            return "\(tunnel.state) \(tunnel.name)"
+            return "connected \(t.name) \(t.url ?? local(t))"
+                + (t.remote == "notListening" ? " (warning: nothing is listening on the remote port)" : "")
+        case "failed": return "failed \(t.name): \(t.error ?? "unknown error")"
+        default: return "\(t.state) \(t.name)"
         }
     }
 
-    static func hosts(_ hosts: [String]) -> String {
-        guard !hosts.isEmpty else { return "No hosts found in ~/.ssh/config." }
-        return hosts.joined(separator: "\n")
-    }
-
-    static func doctor(_ report: DoctorReport) -> String {
-        report.checks.map { check in
-            "[\(check.level.rawValue)] \(check.name): \(check.detail)"
-        }.joined(separator: "\n")
-    }
+    static func hosts(_ hosts: [String]) -> String { hosts.isEmpty ? "No hosts found in ~/.ssh/config." : hosts.joined(separator: "\n") }
+    static func doctor(_ report: DoctorReport) -> String { report.checks.map { "[\($0.level.rawValue)] \($0.name): \($0.detail)" }.joined(separator: "\n") }
 }

@@ -1,32 +1,37 @@
 import Darwin
 import Foundation
 
-/// Minimal blocking Unix-domain socket helpers for the line-based control protocol.
 public enum UnixSocket {
     public struct Failure: Error, CustomStringConvertible {
         public let description: String
         init(_ description: String) { self.description = description }
     }
 
-    private static func address(for path: String) throws -> sockaddr_un {
+    private static func fail(_ op: String, fd: Int32 = -1, unlinkPath: String? = nil) -> Failure {
+        let msg = String(cString: strerror(errno))
+        if fd >= 0 { close(fd) }
+        if let unlinkPath { unlink(unlinkPath) }
+        return Failure("\(op): \(msg)")
+    }
+
+    private static func withUnixAddress<T>(path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T) throws -> T {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array(path.utf8CString)  // includes the terminating NUL
+        let bytes = Array(path.utf8CString)
         guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
             throw Failure("Socket path is too long: \(path)")
         }
-        withUnsafeMutableBytes(of: &addr.sun_path) { destination in
-            bytes.withUnsafeBytes { source in
-                destination.baseAddress!.copyMemory(from: source.baseAddress!, byteCount: source.count)
-            }
+        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
+            bytes.withUnsafeBytes { dst.baseAddress!.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         }
         addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        return addr
+        return withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                body($0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
     }
 
-    private static func errnoMessage() -> String { String(cString: strerror(errno)) }
-
-    /// Receive/send timeouts and no SIGPIPE: a peer that vanishes mid-write must not kill the app.
     public static func configure(_ fd: Int32, timeoutSeconds: Int) {
         var timeout = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
         let size = socklen_t(MemoryLayout<timeval>.size)
@@ -36,66 +41,40 @@ public enum UnixSocket {
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
     }
 
-    /// Creates a listening socket at `path`, replacing a stale file, readable only by this user.
     public static func listen(path: String) throws -> Int32 {
-        var addr = try address(for: path)
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw Failure("socket: \(errnoMessage())") }
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard bound == 0 else {
-            let message = errnoMessage()
-            close(fd)
-            throw Failure("bind \(path): \(message)")
-        }
-        chmod(path, 0o600)
-        guard Darwin.listen(fd, 16) == 0 else {
-            let message = errnoMessage()
-            close(fd)
-            throw Failure("listen: \(message)")
-        }
+        guard fd >= 0 else { throw fail("socket") }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        guard (try withUnixAddress(path: path) { bind(fd, $0, $1) }) == 0 else { throw fail("bind \(path)", fd: fd) }
+        guard chmod(path, 0o600) == 0 else { throw fail("chmod \(path)", fd: fd, unlinkPath: path) }
+        guard Darwin.listen(fd, 16) == 0 else { throw fail("listen", fd: fd, unlinkPath: path) }
         return fd
     }
 
     public static func connect(path: String, timeoutSeconds: Int = 10) throws -> Int32 {
-        var addr = try address(for: path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw Failure("socket: \(errnoMessage())") }
+        guard fd >= 0 else { throw fail("socket") }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         configure(fd, timeoutSeconds: timeoutSeconds)
-        let connected = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard connected == 0 else {
-            let message = errnoMessage()
-            close(fd)
-            throw Failure("connect \(path): \(message)")
+        guard (try withUnixAddress(path: path) { Darwin.connect(fd, $0, $1) }) == 0 else {
+            throw fail("connect \(path)", fd: fd)
         }
         return fd
     }
 
-    /// Reads up to the first newline. Nil on EOF before any data, timeout/error, or oversized input.
     public static func readLine(_ fd: Int32, maxBytes: Int = 1 << 20) -> Data? {
         guard maxBytes > 0 else { return nil }
         var data = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while data.count <= maxBytes {
             var count: Int
-            repeat {
-                count = read(fd, &chunk, chunk.count)
-            } while count < 0 && errno == EINTR
-
+            repeat { count = read(fd, &chunk, chunk.count) } while count < 0 && errno == EINTR
             if count < 0 { return nil }
             if count == 0 { return data.isEmpty ? nil : data }
-
-            if let newline = chunk[..<count].firstIndex(of: 0x0A) {
-                guard data.count + newline <= maxBytes else { return nil }
-                data.append(chunk, count: newline)
+            if let nl = chunk[..<count].firstIndex(of: 0x0A) {
+                guard data.count + nl <= maxBytes else { return nil }
+                data.append(chunk, count: nl)
                 return data
             }
             data.append(chunk, count: count)
@@ -103,43 +82,35 @@ public enum UnixSocket {
         return nil
     }
 
-    public static func writeLine(_ fd: Int32, _ payload: Data) {
+    @discardableResult
+    public static func writeLine(_ fd: Int32, _ payload: Data) -> Bool {
         var bytes = payload
         bytes.append(0x0A)
         var offset = 0
-        bytes.withUnsafeBytes { buffer in
-            guard let base = buffer.baseAddress else { return }
+        return bytes.withUnsafeBytes { buffer in
+            guard let base = buffer.baseAddress else { return true }
             while offset < buffer.count {
-                let written = write(fd, base + offset, buffer.count - offset)
-                if written < 0 {
+                let n = write(fd, base + offset, buffer.count - offset)
+                if n < 0 {
                     if errno == EINTR { continue }
-                    return
+                    return false
                 }
-                if written == 0 { return }
-                offset += written
+                if n == 0 { return false }
+                offset += n
             }
+            return true
         }
     }
 }
 
-/// Advisory file lock keeping a single running app instance per data directory.
 public final class InstanceLock: @unchecked Sendable {
     private let lock = NSLock()
     private var fd: Int32
-
-    private init(fd: Int32) {
-        self.fd = fd
-    }
-
-    deinit {
-        release()
-    }
+    private init(fd: Int32) { self.fd = fd }
+    deinit { release() }
 
     public static func acquire(at url: URL) -> InstanceLock? {
-        try? FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let fd = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC, mode_t(0o600))
         guard fd >= 0 else { return nil }
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
@@ -150,12 +121,47 @@ public final class InstanceLock: @unchecked Sendable {
     }
 
     public func release() {
-        lock.lock()
-        let currentFD = fd
-        fd = -1
-        lock.unlock()
-        guard currentFD >= 0 else { return }
-        flock(currentFD, LOCK_UN)
-        close(currentFD)
+        let current = lock.withLock {
+            let v = fd
+            fd = -1
+            return v
+        }
+        guard current >= 0 else { return }
+        flock(current, LOCK_UN)
+        close(current)
+    }
+}
+
+public struct ControlClient: Sendable {
+    public enum Failure: Error, CustomStringConvertible {
+        case unreachable(String)
+        case badResponse(String)
+
+        public var description: String {
+            switch self {
+            case .unreachable(let reason): "LabTunnel is not reachable: \(reason)"
+            case .badResponse(let reason): "Unexpected reply from LabTunnel: \(reason)"
+            }
+        }
+    }
+
+    public let socketURL: URL
+    public init(socketURL: URL = ControlPaths.defaultSocketURL) { self.socketURL = socketURL }
+
+    public func send(_ request: ControlRequest, timeoutSeconds: Int = 10) throws -> ControlResponse {
+        let payload = try JSONEncoder().encode(request)
+        let fd: Int32
+        do { fd = try UnixSocket.connect(path: socketURL.path, timeoutSeconds: timeoutSeconds) }
+        catch { throw Failure.unreachable("\(error)") }
+        defer { close(fd) }
+        guard UnixSocket.writeLine(fd, payload), let line = UnixSocket.readLine(fd) else {
+            throw Failure.badResponse("no reply")
+        }
+        do { return try JSONDecoder().decode(ControlResponse.self, from: line) }
+        catch { throw Failure.badResponse("\(error)") }
+    }
+
+    public func isRunning() -> Bool {
+        (try? send(ControlRequest(command: "ping"), timeoutSeconds: 1))?.ok == true
     }
 }

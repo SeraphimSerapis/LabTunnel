@@ -9,259 +9,128 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-LabTunnel is a macOS menu bar app that forwards a port on an SSH host to `127.0.0.1` on your Mac. If Grafana on your homelab server only listens on that server's localhost port 3000, LabTunnel makes it available at `http://127.0.0.1:3000` in your browser.
-
-It includes a `labtunnel` command and an agent skill. Scripts and coding agents use them to create, connect and inspect the same tunnels you see in the menu bar.
+LabTunnel is a macOS menu bar app that forwards ports on an SSH host to `127.0.0.1` on your Mac. It ships with a `labtunnel` CLI and an agent skill so scripts and coding agents manage the same tunnels as the UI.
 
 > [!NOTE]
-> **For AI agents.** To operate LabTunnel for a user, follow [skills/labtunnel/SKILL.md](skills/labtunnel/SKILL.md). To change LabTunnel's code, read [AGENTS.md](AGENTS.md).
+> **For AI agents.** Follow [skills/labtunnel/SKILL.md](skills/labtunnel/SKILL.md) to operate LabTunnel. Read [AGENTS.md](AGENTS.md) before changing code.
 
 ## Quick start
 
 1. Download `LabTunnel-<version>.zip` from the [latest release](https://github.com/SeraphimSerapis/LabTunnel/releases/latest), unzip it, and move `LabTunnel.app` to `/Applications`.
-2. Open LabTunnel. Its icon appears in the menu bar, not in the Dock.
-3. In the gear menu, choose **Set Up CLI & Agent Skill…**.
-4. Add a tunnel and open it:
+2. Open `LabTunnel.app` (it appears only in the menu bar).
+3. In the gear menu, choose **Set Up CLI & Agent Skill…** to symlink `~/.local/bin/labtunnel` and install `~/.agents/skills/labtunnel/SKILL.md`.
+4. Add and open a tunnel (using any host `ssh` reaches without prompts):
 
    ```sh
    labtunnel add --name Grafana --host homelab --remote-port 3000 --connect
    labtunnel open Grafana
    ```
 
-`homelab` is any host you can reach with `ssh homelab` without typing a password. You can also add tunnels in the menu instead of using the CLI.
-
 ## Requirements
 
-- A Mac with Apple silicon, running macOS 14 Sonoma or later.
-- SSH access that works without prompts. LabTunnel runs `ssh` with `BatchMode=yes`, so it never asks for a password, a key passphrase, or a host key confirmation. Use a key or an `ssh-agent`, and run `ssh <host>` once in Terminal to accept the host key.
-- Xcode 15 or later, or the Xcode Command Line Tools, only if you build from source.
+- Mac with Apple silicon running macOS 14 Sonoma or later.
+- Non-interactive SSH auth (`BatchMode=yes`): use SSH keys or `ssh-agent`, and run `ssh <host>` once in Terminal to accept host keys.
+- Xcode 15+ or Command Line Tools if building from source.
 
-## Install
-
-### Download a release
-
-Each [release](https://github.com/SeraphimSerapis/LabTunnel/releases) has a zip of the app, signed with a Developer ID and notarized by Apple.
-
-1. Unzip it and move `LabTunnel.app` to `/Applications`. Launch at Login expects the app there.
-2. Open the app. macOS asks once whether to open an app downloaded from the internet.
-3. In the gear menu, choose **Set Up CLI & Agent Skill…**. This links the command to `~/.local/bin/labtunnel` and copies the agent skill to `~/.agents/skills/labtunnel/SKILL.md`. Running `/Applications/LabTunnel.app/Contents/Helpers/labtunnel setup` does the same and also tells you if `~/.local/bin` is not on your `PATH`.
-
-LabTunnel does not update itself. To upgrade, quit it, replace the app in `/Applications` with the new download, and open it again. Your saved tunnels stay. Run **Set Up CLI & Agent Skill…** again to refresh the agent skill.
-
-### Build from source
+## Install from source & uninstall
 
 ```sh
 git clone https://github.com/SeraphimSerapis/LabTunnel.git
 cd LabTunnel
-./scripts/install.sh
+./scripts/install.sh   # builds release app, signs, copies to /Applications (or DEST=...), runs setup
 ```
 
-`./scripts/install.sh` does this:
+To upgrade a release install, quit LabTunnel, replace `/Applications/LabTunnel.app`, reopen it, and re-run **Set Up CLI & Agent Skill…** to refresh the skill.
 
-1. Builds `build/LabTunnel.app` in release mode.
-2. Signs it with `SIGN_IDENTITY` if you set it. Otherwise it uses the first "Developer ID Application" or "Apple Development" identity in your keychain, and falls back to an ad hoc signature.
-3. Quits a running LabTunnel, which stops its tunnels.
-4. Copies the app to `/Applications`. Set `DEST=~/Applications` to install somewhere else.
-5. Runs `labtunnel setup`, the same step as **Set Up CLI & Agent Skill…**.
+To uninstall, turn off **Launch at Login**, quit LabTunnel, and delete `/Applications/LabTunnel.app`, `~/.local/bin/labtunnel`, `~/.agents/skills/labtunnel/`, and `~/Library/Application Support/LabTunnel/`.
 
-### Uninstall
+## Menu bar app
 
-1. Turn off **Launch at Login** in the gear menu, then quit LabTunnel.
-2. Delete `/Applications/LabTunnel.app`, `~/.local/bin/labtunnel` and `~/.agents/skills/labtunnel/`.
-3. Delete `~/Library/Application Support/LabTunnel/` to remove your saved tunnels.
+Click the menu bar icon and press `Cmd+N` (**Add Tunnel**). When 6 or more tunnels exist (or on `Cmd+F`), a search bar filters by name, host, remote host, group, or port.
 
-## Use the menu bar app
-
-Click the menu bar icon, then **Add Tunnel** (`Cmd+N`).
-
-| Field | What it does |
+| Field | Behavior |
 | --- | --- |
-| Name | Label in the menu. The CLI addresses tunnels by this name, so it must be unique, ignoring case. |
-| Group | Optional. Tunnels with the same group appear under one header (case-insensitive) with a button to connect or disconnect all of them. |
-| Host | Anything `ssh` accepts: a `~/.ssh/config` alias, a hostname, or `user@host`. The field suggests aliases from `~/.ssh/config`, including files it `Include`s. |
-| Remote port | The port the service listens on, on the target host. |
-| Local port | The port on your Mac. Leave it empty to use the remote port. |
-| Remote bind | Under **Advanced**. The target host reachable from the SSH host. Defaults to `127.0.0.1`; set another IP or hostname when jumping through a bastion. |
-| Type | HTTP, HTTPS or TCP. HTTP and HTTPS tunnels get **Open in Browser** and **Copy URL**. TCP tunnels get **Copy Address**. |
-| Use a free port if the local port is busy | Picks the next free port above the local port when it is taken. Leave it off when the port must stay fixed, for example for an OAuth redirect URI. |
-| Connect when LabTunnel starts | Connects the tunnel at launch. Combine it with **Launch at Login** in the gear menu to get your tunnels back after a reboot. |
+| Name | Unique tunnel label (case-insensitive). |
+| Group | Optional section header with group connect/disconnect controls. |
+| Host | SSH destination (`~/.ssh/config` alias, hostname, or `user@host`), with config suggestions. |
+| Remote port | Target port on the SSH side. |
+| Local port | Port on `127.0.0.1` (defaults to remote port). |
+| Remote bind | Under **Advanced**. Target host from the SSH host's view (defaults to `127.0.0.1`). |
+| Type | `HTTP`, `HTTPS` (adds **Open in Browser** / **Copy URL**), or `TCP` (**Copy Address**). |
+| Free port fallback | Picks the next free local port if busy. Keep off for fixed OAuth redirect URIs. |
+| Connect on launch | Connects at app start (pair with **Launch at Login** in the gear menu). |
 
-The switch on each row connects or disconnects that tunnel. Any number can be on at once, and the menu bar icon shows how many are connected. Connected rows offer a 1-click quick action to open the URL or copy the address, show when a fallback local port is in use, and let you **Re-check Remote**, **Duplicate…**, **Copy Error**, **Edit…** or **Delete** from the `…` menu. When you have 6 or more tunnels (or press `Cmd+F`), a search bar filters by name, host, remote host, group or port. Saving a new host, remote bind, or port for a connected tunnel reconnects it with the new settings.
-
-| Dot | Meaning |
+| Dot | State |
 | --- | --- |
 | Gray | Off. |
-| Orange | Connecting, or reconnecting after the connection dropped. |
+| Orange | Connecting or reconnecting after a drop. |
 | Green | Connected. |
 | Yellow | Connected, but nothing answers on the remote port. |
-| Red | Failed. The row shows the error from `ssh` (hover for the full text). |
+| Red | Failed (row shows the `ssh` error). |
 
-A connected row shows the bytes sent (↑) and received (↓) through the tunnel, plus the current rate while data flows. The counts cover what your local apps sent and received, without SSH overhead. They carry over automatic reconnects and reset when you switch the tunnel off.
+Connected rows display payload bytes sent/received and live transfer rates across automatic reconnects.
 
-The gear menu includes **Connect All** / **Disconnect All**, **Launch at Login**, **Set Up CLI & Agent Skill…**, **Open Config Folder**, and **Quit**.
+## CLI
 
-## Use the CLI
-
-`labtunnel` controls the running app. If the app is not running, commands that talk to it start it in the background.
+`labtunnel` talks to the running app over a Unix socket and starts the app in the background if needed. Target tunnels by case-insensitive name, id, or id prefix (4+ chars); pass `--` before names starting with `-`. Run `labtunnel help` (or `-h`) for full command flags.
 
 ```sh
-labtunnel list
-labtunnel add --name Grafana --host homelab --remote-port 3000 --connect
-labtunnel open Grafana
-labtunnel status Grafana --json
-labtunnel recheck Grafana
+labtunnel list [--group G] [--json]
+labtunnel status [TUNNEL...] [--group G] [--json]
+labtunnel add --name Grafana --host homelab --remote-port 3000 --connect --json
 labtunnel update Grafana --local-port 4000
-labtunnel connect --group Monitoring
-labtunnel disconnect --all
-labtunnel hosts
-labtunnel doctor
-labtunnel version
-labtunnel help
+labtunnel open Grafana [--no-connect] [--timeout 20]
+labtunnel connect|disconnect|recheck Grafana | --group G | --all
+labtunnel remove Grafana
+labtunnel hosts | doctor | version [--json]
 ```
 
-- A tunnel is addressed by its name (case-insensitive), its id, or an id prefix of at least 4 characters. Use `--` to stop option parsing before names that start with `-`.
-- `connect`, `add --connect`, and `open` wait until each tunnel is connected or has failed. The default timeout is 20 seconds. Change it with `--timeout SECONDS`, or return at once with `--no-wait` (or pass `--no-connect` to `open` so it will not start an idle tunnel).
-- `update` reconnects a connected tunnel when its host, remote host, or ports change.
-- `recheck` re-probes whether the remote port is listening on connected tunnels.
-- `hosts` prints the SSH host aliases discovered from `~/.ssh/config`.
-- `doctor` checks app reachability, socket permissions, CLI/skill setup, `PATH`, `/usr/bin/ssh`, `ssh-agent` loaded key count, and tunnel health.
-- Names are unique, ignoring case. The CLI and the menu both reject a name that is already taken. If tunnels saved by an older version share a name, that name is ambiguous, and the error lists the ids to use instead.
+With `--json`, every command outputs one JSON object with `ok`, `tunnels[]`, and (on failure) `error` and `code`.
 
-`labtunnel help` (or `-h` / `--help` on any subcommand) prints every command and flag.
-
-### JSON output
-
-With `--json`, every command prints one JSON object. This is `labtunnel status Grafana --json` for a connected tunnel:
-
-```json
-{
-  "ok" : true,
-  "tunnels" : [
-    {
-      "activeLocalPort" : 3000,
-      "connectOnLaunch" : false,
-      "group" : "Monitoring",
-      "host" : "homelab",
-      "id" : "B51759E3-CF4C-476F-A430-025607DDA957",
-      "localPort" : 3000,
-      "name" : "Grafana",
-      "remote" : "listening",
-      "remotePort" : 3000,
-      "scheme" : "http",
-      "state" : "connected",
-      "traffic" : {
-        "down" : 48213,
-        "downRate" : 0,
-        "up" : 1520,
-        "upRate" : 0
-      },
-      "uptimeSeconds" : 42,
-      "url" : "http://127.0.0.1:3000",
-      "useFreePortIfBusy" : false
-    }
-  ]
-}
-```
-
-| Field | Values |
-| --- | --- |
-| `state` | `idle`, `connecting`, `connected`, `reconnecting` or `failed`. |
-| `error` | The `ssh` error message. Present only when `state` is `failed`. |
-| `activeLocalPort` | The port in use while the tunnel is active. It differs from `localPort` after a free-port fallback. |
-| `remoteHost` | Target host on the SSH side, present when different from `127.0.0.1`. |
-| `url` | Present while connected, for `http` and `https` tunnels. |
-| `remote` | `listening`, `notListening` or `unknown`. Meaningful only while connected. |
-| `uptimeSeconds` | Elapsed connection time in seconds while connected. |
-| `traffic` | Bytes `up` and `down` since the tunnel was switched on, and the current rates in bytes per second. |
-
-A failed command has `"ok": false`, a readable `error`, and a `code`:
-
-```json
-{
-  "code" : "not_found",
-  "error" : "No tunnel named or with id 'nope'.",
-  "ok" : false,
-  "tunnels" : []
-}
-```
-
-### Exit codes
-
-| Code | Meaning | JSON `code` |
+| Exit code | Meaning | JSON `code` |
 | --- | --- | --- |
-| 0 | Success. | |
-| 1 | Any other error. | `internal` |
-| 2 | Bad usage, an invalid value, or a name that is already taken. | `usage`, `invalid`, `exists` |
-| 3 | No tunnel matches, or a name matches more than one. | `not_found`, `ambiguous` |
-| 4 | The app is not reachable. | `unreachable` |
-| 5 | A tunnel failed or timed out while connecting. | `connect_failed`, `timeout` |
+| 0 | Success | |
+| 1 | Other error | `internal` |
+| 2 | Invalid usage, bad value, or duplicate name | `usage`, `invalid`, `exists` |
+| 3 | Unknown or ambiguous tunnel | `not_found`, `ambiguous` |
+| 4 | App unreachable | `unreachable` |
+| 5 | Connect failed or timed out | `connect_failed`, `timeout` |
 
-## Agent skill
+## Architecture & data files
 
-[skills/labtunnel/SKILL.md](skills/labtunnel/SKILL.md) teaches a coding agent to reuse existing tunnels, add missing ones, connect, hand the user a URL, and disconnect when done. `labtunnel setup` copies it to `~/.agents/skills/labtunnel/`. Agents that load skills from `~/.agents/skills` pick it up in their next session. For other agents, point them at the file.
+- **One `ssh -N` per tunnel**: disables `ControlMaster` (`ControlPath=none`) so LabTunnel owns each child lifetime, binds `127.0.0.1:<local>:<remote-host>:<remote>`, and checks remote reachability on connect.
+- **Auto-reconnect**: retries dropped connections with 1s, 2s, 4s, 8s, 16s, 30s backoff and restarts immediately on wake or `NWPathMonitor` network recovery.
+- **Crash cleanup & single instance**: one shared `/bin/sh` lifeline watchdog stops active tunnels if the app crashes; `ssh-pids.json` reaps leftovers on next launch; `instance.lock` (`flock`) enforces one instance per data directory.
+- **Traffic accounting**: one lazy `/usr/bin/nettop` PTY monitors loopback bytes only while at least one tunnel is connected.
 
-## How it works
-
-Each tunnel runs its own `ssh` process:
-
-```sh
-/usr/bin/ssh -N -a -x -o BatchMode=yes -o ControlMaster=no -o ControlPath=none \
-  -o ConnectTimeout=10 -o ExitOnForwardFailure=yes \
-  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-  -L 127.0.0.1:<local>:<remote-host>:<remote> -- <host>
-```
-
-- The forward listens on your Mac's `127.0.0.1` only, so other devices on your network cannot use it.
-- On the host, `ssh` connects to `127.0.0.1:<remote>` by default (or `<remote-host>:<remote>` if configured). A service that listens only on `::1` or on a specific LAN address will not answer on `127.0.0.1` unless you set **Remote bind**.
-- Connection multiplexing is off. With `ControlMaster auto` in `~/.ssh/config`, `ssh` would hand the forward to a shared master process and exit, and LabTunnel could no longer stop the tunnel. The rest of your SSH config, such as `User`, `IdentityFile` and `ProxyJump`, still applies.
-- A tunnel counts as connected once its `ssh` process is listening on the local port. LabTunnel then opens one test connection through it. If the remote port is closed, `ssh` drops that connection, and the dot turns yellow. The remote service sees one short, empty connection each time this check runs, at connect and on **Re-check Remote**. If traffic subsequently flows downstream, the yellow state clears automatically.
-- A tunnel that drops after it was up reconnects after 1, 2, 4, 8 and 16 seconds, then every 30 seconds. It also reacts immediately when the Mac wakes from sleep or when the active network path changes (`NWPathMonitor`). A tunnel that fails before it ever connected stays failed. Switching a tunnel off stops the retries.
-- Quitting LabTunnel stops every tunnel. If the app crashes or is force-quit, a single shared watchdog process stops all active `ssh` processes right away when its lifeline pipe closes. As a backup, the next launch stops any leftover tunnel processes it recorded.
-- Only one copy of LabTunnel runs per data directory, guarded by an `flock` lock (`instance.lock`) and control socket check. A second copy exits right after launch.
-- The traffic counts come from a single shared `nettop` process, started only while at least one tunnel is connected. It watches the loopback connections of each connected tunnel's `ssh` process.
-
-LabTunnel keeps its files in `~/Library/Application Support/LabTunnel/` (with mode `0700` on the directory):
-
-| File | Contents |
-| --- | --- |
-| `tunnels.json` | Your saved tunnels. Plain JSON that you can back up, or edit while the app is not running. |
-| `ssh-pids.json` | Process IDs of running tunnels, used for cleanup after a crash. |
-| `instance.lock` | Advisory `flock` lock preventing two instances from sharing one data directory. |
-| `control.sock` | The Unix socket the CLI talks to. Its mode is `0600`, so only your user can connect. |
+State lives in `~/Library/Application Support/LabTunnel/` (`0700`): `tunnels.json`, `ssh-pids.json`, `instance.lock`, and `control.sock` (`0600`).
 
 ## Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
-| `Host key verification failed.` | Run `ssh <host>` once in Terminal and accept the host key. |
-| `Permission denied (publickey)` | LabTunnel cannot type passwords or passphrases. Add your key to the agent with `ssh-add --apple-use-keychain <key file>`. `ssh -o BatchMode=yes <host> true` must succeed in Terminal. |
-| `Local port N is already in use.` | Another program listens on that port. `lsof -nP -iTCP:N -sTCP:LISTEN` shows which one. Choose a different local port, or turn on **Use a free port if the local port is busy**. |
-| Yellow dot | `ssh` is connected, but nothing accepts connections on `<remote-host>:<remote>` on the host. Check that the service runs and listens on loopback or on the configured **Remote bind** address. |
-| `LabTunnel is not reachable` (exit code 4) | Open LabTunnel.app once. A `labtunnel-cli` binary run from `.build/` starts whichever LabTunnel.app macOS has registered, which may not be your build, so start the app you want first. |
-| Launch at Login does not stay on | Move LabTunnel.app to `/Applications`, or approve LabTunnel in System Settings under General > Login Items. |
+| `Host key verification failed.` | Run `ssh <host>` once in Terminal to accept the key. |
+| `Permission denied (publickey)` | Load your key (`ssh-add --apple-use-keychain <key>`). Verify `ssh -o BatchMode=yes <host> true`. |
+| `Local port N is already in use.` | Check `lsof -nP -iTCP:N -sTCP:LISTEN`, pick another port, or enable free-port fallback. |
+| Yellow dot | Nothing accepts connections on `<remote-host>:<remote>` on the remote host. |
+| `LabTunnel is not reachable` (4) | Open `LabTunnel.app` once, or run `labtunnel doctor` to inspect socket and agent health. |
+| Launch at Login stays off | Move `LabTunnel.app` to `/Applications` and approve it under System Settings > Login Items. |
 
 ## Development
 
 ```sh
-swift build                                    # debug build of the app and the CLI
-swift test                                     # unit and integration tests, no network needed
-./scripts/build-app.sh && open build/LabTunnel.app
+swift build                   # debug build
+swift test                    # unit and integration tests (offline)
+./scripts/build-app.sh        # assemble and sign build/LabTunnel.app
 ```
 
 | Path | Contents |
 | --- | --- |
-| `Sources/LabTunnel/` | The menu bar app: UI, tunnel manager, `ssh` and `nettop` processes, control socket server. |
-| `Sources/LabTunnelCLI/` | The `labtunnel` command: argument parsing and output. |
-| `Sources/LabTunnelControl/` | Code shared by the app and the CLI: the JSON protocol, the Unix socket, `InstanceLock`, and the CLI and skill installer. |
-| `Tests/LabTunnelTests/` | XCTest suites. |
-| `skills/labtunnel/` | The agent skill. The build copies it into the app bundle. |
-| `scripts/` | Build, install, notarize and icon scripts. |
-| `Resources/` | `Info.plist` and the app icon. |
+| `Sources/LabTunnel/` | Menu bar app, tunnel lifecycle, `ssh`/`nettop`/watchdog management, socket server. |
+| `Sources/LabTunnelCLI/` | `labtunnel` CLI parser, runner, and formatters. |
+| `Sources/LabTunnelControl/` | Shared wire protocol, `UnixSocket`, `InstanceLock`, `ControlClient`, and `AgentSetup`. |
+| `Tests/LabTunnelTests/` | Offline XCTest suites (`ModelAndEngineTests`, `ManagerAndControlTests`, `CLITests`). |
+| `skills/labtunnel/` | Agent skill bundled into the app. |
+| `scripts/`, `Resources/` | Build, install, sign, notarize, release, icon/banner scripts, and plist/icns. |
 
-Maintainers cut a release with `./scripts/release.sh`. It builds from a clean commit, signs with the local Developer ID certificate, notarizes and staples the app with `./scripts/notarize.sh`, and writes `build/LabTunnel-<version>.zip`. It takes the version from `Resources/Info.plist` and prints the `git tag` and `gh release create` commands without running them. The headers of both scripts describe the one-time setup. `./scripts/make-icon.sh` regenerates `Resources/AppIcon.icns` after you edit `scripts/make-icon.swift`. `swift scripts/make-banner.swift docs/banner.png` redraws the README banner from the icon.
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request. Report security issues as described in [SECURITY.md](SECURITY.md).
-
-## License
-
-LabTunnel is available under the [MIT License](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). LabTunnel is released under the [MIT License](LICENSE).
