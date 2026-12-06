@@ -1,49 +1,43 @@
 import AppKit
 import Darwin
+import LabTunnelControl
 import Network
 import Observation
 
-/// Owns the saved tunnels and the `ssh` processes behind them.
 @MainActor
 @Observable
 final class TunnelManager {
-    private(set) var tunnels: [Tunnel] = [] {
-        didSet { notifyWaiters() }
+    private struct Runtime {
+        var process: Process?
+        var stderr: OutputTail?
+        var waitTask: Task<Void, Never>?
+        var retryTask: Task<Void, Never>?
+        var recheckToken: UInt64 = 0
+        var counter = TrafficCounter()
+        var retrying = false
+        var attempts = 0
     }
-    private(set) var states: [UUID: TunnelState] = [:] {
-        didSet { notifyWaiters() }
-    }
-    /// The port each active tunnel really listens on. Differs from `Tunnel.localPort`
-    /// when the preferred port was busy and the entry allows a fallback.
+
+    private(set) var tunnels: [Tunnel] = [] { didSet { notifyWaiters() } }
+    private(set) var states: [UUID: TunnelState] = [:] { didSet { notifyWaiters() } }
     private(set) var localPorts: [UUID: Int] = [:]
-    private(set) var remoteStatus: [UUID: RemoteStatus] = [:] {
-        didSet { notifyWaiters() }
-    }
+    private(set) var remoteStatus: [UUID: RemoteStatus] = [:] { didSet { notifyWaiters() } }
     private(set) var traffic: [UUID: Traffic] = [:]
     private(set) var connectedSince: [UUID: Date] = [:]
 
-    @ObservationIgnored private var processes: [UUID: Process] = [:]
-    @ObservationIgnored private var outputTails: [UUID: OutputTail] = [:]
-    @ObservationIgnored private var waitTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var runtime: [UUID: Runtime] = [:]
+    @ObservationIgnored private var nextRecheckToken: UInt64 = 0
     @ObservationIgnored private var watchdog: Watchdog?
     @ObservationIgnored private var trackedWatchdogPIDs: Set<Int32> = []
     @ObservationIgnored private var trafficMonitor: TrafficMonitor?
     @ObservationIgnored private var trafficMonitorID: UUID?
     @ObservationIgnored private var pidToTunnel: [Int32: UUID] = [:]
     @ObservationIgnored private var monitorRestartTask: Task<Void, Never>?
-    @ObservationIgnored private var counters: [UUID: TrafficCounter] = [:]
-    /// Tunnels in auto-reconnect mode: they were up once, so failures are retried, not reported.
-    @ObservationIgnored private var retrying: Set<UUID> = []
-    @ObservationIgnored private var attempts: [UUID: Int] = [:]
-    @ObservationIgnored private var retryTasks: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored private var waiters: [UUID: @MainActor @Sendable () -> Void] = [:]
+    @ObservationIgnored private var waiters: [UUID: (CheckedContinuation<Void, Never>, Task<Void, Never>)] = [:]
     @ObservationIgnored private let storeURL: URL
     @ObservationIgnored private let sshExecutable: URL
     @ObservationIgnored private let pidRegistry: PIDRegistry
-    @ObservationIgnored private let probeQueue = DispatchQueue(
-        label: "dev.messerschmidt.labtunnel.probe",
-        attributes: .concurrent
-    )
+    @ObservationIgnored private let probeQueue = DispatchQueue(label: "dev.messerschmidt.labtunnel.probe", attributes: .concurrent)
     @ObservationIgnored private let networkQueue = DispatchQueue(label: "dev.messerschmidt.labtunnel.network")
     @ObservationIgnored private nonisolated(unsafe) var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var pathMonitor: NWPathMonitor?
@@ -51,7 +45,6 @@ final class TunnelManager {
     @ObservationIgnored private var lastPathStatus: NWPath.Status?
     @ObservationIgnored private var lastInterfaceType: NWInterface.InterfaceType?
 
-    /// `sshExecutable` exists for tests, which substitute a stand-in that never connects.
     init(storeURL: URL = TunnelManager.defaultStoreURL,
          sshExecutable: URL = URL(fileURLWithPath: "/usr/bin/ssh"),
          monitorNetwork: Bool? = nil) {
@@ -62,19 +55,15 @@ final class TunnelManager {
         pidRegistry.reapOrphans()
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.restartAfterWake() }
-        }
-        let shouldMonitorNetwork = monitorNetwork ?? (sshExecutable.path == "/usr/bin/ssh")
-        if shouldMonitorNetwork {
+        ) { [weak self] _ in Task { @MainActor in self?.restartAfterNetworkRecovery() } }
+
+        if monitorNetwork ?? (sshExecutable.path == "/usr/bin/ssh") {
             let monitor = NWPathMonitor()
             monitor.pathUpdateHandler = { [weak self] path in
                 guard let self else { return }
                 self.pathDebounceWork?.cancel()
                 let item = DispatchWorkItem { [weak self] in
-                    Task { @MainActor [weak self] in
-                        self?.handleNetworkPathChange(path)
-                    }
+                    Task { @MainActor [weak self] in self?.handleNetworkPathChange(path) }
                 }
                 self.pathDebounceWork = item
                 self.networkQueue.asyncAfter(deadline: .now() + .milliseconds(500), execute: item)
@@ -85,52 +74,39 @@ final class TunnelManager {
     }
 
     deinit {
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-        }
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         pathDebounceWork?.cancel()
         pathMonitor?.cancel()
     }
 
     nonisolated static var defaultStoreURL: URL {
-        FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("LabTunnel/tunnels.json")
+        ControlPaths.defaultDirectoryURL.appendingPathComponent("tunnels.json")
     }
 
     var connectedCount: Int { tunnels.filter { state(of: $0) == .connected }.count }
     var activeCount: Int { tunnels.filter { state(of: $0).isActive }.count }
     var reconnectingCount: Int { tunnels.filter { state(of: $0) == .reconnecting }.count }
-    var failedCount: Int {
-        tunnels.filter {
-            if case .failed = state(of: $0) { return true }
-            return false
-        }.count
-    }
     var knownHosts: [String] { Array(Set(tunnels.map(\.host))).sorted() }
 
     var knownGroups: [String] {
         var firstCasing: [String: String] = [:]
         for tunnel in tunnels where !tunnel.group.isEmpty {
-            let key = tunnel.group.lowercased()
-            if firstCasing[key] == nil {
-                firstCasing[key] = tunnel.group
-            }
+            let key = Tunnel.normalizedKey(tunnel.group)
+            if firstCasing[key] == nil { firstCasing[key] = tunnel.group }
         }
         return firstCasing.values.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
-    /// Ungrouped entries first, then one section per group in alphabetical order.
     var sections: [TunnelSection] {
         var result: [TunnelSection] = []
         let ungrouped = tunnels.filter { $0.group.isEmpty }
         if !ungrouped.isEmpty { result.append(TunnelSection(name: "", tunnels: ungrouped)) }
         var grouped: [String: [Tunnel]] = [:]
         for tunnel in tunnels where !tunnel.group.isEmpty {
-            grouped[tunnel.group.lowercased(), default: []].append(tunnel)
+            grouped[Tunnel.normalizedKey(tunnel.group), default: []].append(tunnel)
         }
         for group in knownGroups {
-            result.append(TunnelSection(name: group, tunnels: grouped[group.lowercased()] ?? []))
+            result.append(TunnelSection(name: group, tunnels: grouped[Tunnel.normalizedKey(group)] ?? []))
         }
         return result
     }
@@ -146,8 +122,6 @@ final class TunnelManager {
 
     // MARK: Editing
 
-    /// Adds or replaces `tunnel`. A live tunnel whose host or ports changed reconnects with
-    /// the new settings; renaming, regrouping or changing the type leaves it running.
     func save(_ tunnel: Tunnel) {
         guard let index = tunnels.firstIndex(where: { $0.id == tunnel.id }) else {
             tunnels.append(tunnel)
@@ -163,148 +137,104 @@ final class TunnelManager {
         if restart && wasActive { connect(tunnel) }
     }
 
-    /// Names are how the CLI and agents address tunnels, so they stay unique, ignoring case.
     func isNameTaken(_ name: String, except id: UUID?) -> Bool {
-        let wanted = name.trimmingCharacters(in: .whitespaces)
-        return tunnels.contains { $0.id != id && $0.name.caseInsensitiveCompare(wanted) == .orderedSame }
+        let wanted = Tunnel.normalizedKey(name)
+        return tunnels.contains { $0.id != id && Tunnel.normalizedKey($0.name) == wanted }
     }
 
     func delete(_ tunnel: Tunnel) {
         disconnect(tunnel)
         tunnels.removeAll { $0.id == tunnel.id }
         states[tunnel.id] = nil
-        connectedSince[tunnel.id] = nil
+        runtime[tunnel.id] = nil
         persist()
     }
 
     // MARK: Connecting
 
-    func toggle(_ tunnel: Tunnel) {
-        state(of: tunnel).isActive ? disconnect(tunnel) : connect(tunnel)
-    }
+    func toggle(_ tunnel: Tunnel) { state(of: tunnel).isActive ? disconnect(tunnel) : connect(tunnel) }
 
-    /// Switches every entry in `group` on or off.
     func setGroup(_ group: String, connected: Bool) {
-        for tunnel in tunnels where tunnel.group.caseInsensitiveCompare(group) == .orderedSame {
+        let key = Tunnel.normalizedKey(group)
+        for tunnel in tunnels where Tunnel.normalizedKey(tunnel.group) == key {
             let active = state(of: tunnel).isActive
             if connected && !active { connect(tunnel) }
             if !connected && active { disconnect(tunnel) }
         }
     }
 
-    func connectOnLaunchTunnels() {
-        tunnels.filter(\.connectOnLaunch).forEach(connect)
-    }
+    func connectOnLaunchTunnels() { tunnels.filter(\.connectOnLaunch).forEach(connect) }
+    func connectAll() { tunnels.filter { !state(of: $0).isActive }.forEach(connect) }
 
-    func connectAll() {
-        for tunnel in tunnels where !state(of: tunnel).isActive {
-            connect(tunnel)
-        }
-    }
-
-    /// User-initiated connect. Starts a fresh attempt: failures are reported, not retried,
-    /// until the tunnel has been up once.
     func connect(_ tunnel: Tunnel) {
-        guard processes[tunnel.id] == nil else { return }
+        guard runtime[tunnel.id]?.process == nil else { return }
         cancelRetry(tunnel.id)
-        counters[tunnel.id] = nil
+        runtime[tunnel.id, default: Runtime()].counter = TrafficCounter()
         traffic[tunnel.id] = nil
         start(tunnel)
     }
 
     func disconnect(_ tunnel: Tunnel) {
-        let id = tunnel.id
-        cancelRetry(id)
-        waitTasks.removeValue(forKey: id)?.cancel()
-        // Close stderr tail before terminating so intentional disconnects do not wait 2s on stderr.
-        outputTails.removeValue(forKey: id)?.close()
-        // Drop the process first so its termination handler knows this was deliberate.
-        if let process = processes.removeValue(forKey: id) {
-            let pid = process.processIdentifier
-            pidRegistry.remove(pid)
-            untrackWatchdog(pid: pid)
-            process.terminate()
-        }
-        stopTrafficMonitoring(id: id)
-        counters[id] = nil
-        traffic[id] = nil
-        states[id] = .idle
-        localPorts[id] = nil
-        remoteStatus[id] = nil
-        connectedSince[id] = nil
+        tearDownProcess(id: tunnel.id)
+        states[tunnel.id] = .idle
     }
 
-    /// Called on app quit. Waits briefly so the local ports are free again afterwards.
     func disconnectAll() {
-        waitTasks.values.forEach { $0.cancel() }
-        waitTasks.removeAll()
-        retryTasks.values.forEach { $0.cancel() }
-        retryTasks.removeAll()
-        retrying.removeAll()
-        attempts.removeAll()
         monitorRestartTask?.cancel()
         monitorRestartTask = nil
-
         trafficMonitor?.stop()
         trafficMonitor = nil
         trafficMonitorID = nil
         pidToTunnel.removeAll()
-
-        // Stop the watchdog first. Once our process exits it would otherwise fire at PIDs
-        // that already belong to nothing, or to something else.
+        // Stop watchdog first so teardown does not trigger orphan kills.
         trackedWatchdogPIDs.removeAll()
         watchdog?.stop()
         watchdog = nil
 
-        outputTails.values.forEach { $0.close() }
-        outputTails.removeAll()
+        var running: [Process] = []
+        for id in Array(runtime.keys) {
+            runtime[id]?.waitTask?.cancel()
+            runtime[id]?.retryTask?.cancel()
+            runtime[id]?.stderr?.close()
+            if let proc = runtime[id]?.process { running.append(proc) }
+        }
+        runtime.removeAll()
 
-        let running = Array(processes.values)
-        processes.removeAll()
-        running.forEach {
-            if $0.isRunning { $0.terminate() }
-        }
+        running.forEach { if $0.isRunning { $0.terminate() } }
         let deadline = Date().addingTimeInterval(2.0)
-        while running.contains(where: \.isRunning) && Date() < deadline {
-            usleep(20_000)
-        }
-        for process in running where process.isRunning {
-            kill(process.processIdentifier, SIGKILL)
-        }
+        while running.contains(where: \.isRunning) && Date() < deadline { usleep(20_000) }
+        for proc in running where proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
 
         pidRegistry.clear()
-        counters.removeAll()
         traffic.removeAll()
-        for id in states.keys { states[id] = .idle }
         localPorts.removeAll()
         remoteStatus.removeAll()
         connectedSince.removeAll()
+        for id in states.keys { states[id] = .idle }
     }
 
-    /// Re-runs the "is anything listening on the remote side" check for a connected tunnel.
     func recheckRemote(_ tunnel: Tunnel) {
         let id = tunnel.id
-        guard states[id] == .connected, let port = localPorts[id], let process = processes[id] else { return }
+        guard states[id] == .connected, let port = localPorts[id], let proc = runtime[id]?.process else { return }
+        nextRecheckToken &+= 1
+        let token = nextRecheckToken
+        runtime[id, default: Runtime()].recheckToken = token
         remoteStatus[id] = .unknown
         let queue = probeQueue
         Task { [weak self] in
-            let result = await withCheckedContinuation { continuation in
-                queue.async {
-                    continuation.resume(returning: probeRemoteListening(localPort: port))
-                }
+            let result = await withCheckedContinuation { cont in
+                queue.async { cont.resume(returning: probeRemoteListening(localPort: port)) }
             }
-            guard let self, self.processes[id] === process, self.states[id] == .connected else { return }
-            switch result {
-            case true?: self.remoteStatus[id] = .listening
-            case false?: self.remoteStatus[id] = .notListening
-            case nil: self.remoteStatus[id] = .unknown
+            guard let self, self.runtime[id]?.recheckToken == token,
+                  self.runtime[id]?.process === proc, self.states[id] == .connected else { return }
+            self.remoteStatus[id] = switch result {
+            case true?: .listening
+            case false?: .notListening
+            case nil: .unknown
             }
         }
     }
 
-    /// Waits until every tunnel in `ids` settles into connected, failed, or idle (or is removed),
-    /// and any connected tunnel finishes its initial remote check (up to 4s after settling).
-    /// Returns `true` only if `timeout` expires while a tunnel is still connecting or reconnecting.
     func waitForSettlement(ids: [UUID], timeout: TimeInterval) async -> Bool {
         let clock = ContinuousClock()
         let overallDeadline = clock.now + .seconds(max(0, timeout))
@@ -314,81 +244,58 @@ final class TunnelManager {
             let (settled, remoteDone) = settlementStatus(for: ids)
             if settled {
                 if remoteDone { return false }
-                if settledAt == nil { settledAt = clock.now }
+                settledAt = settledAt ?? clock.now
                 if let settledAt, clock.now >= settledAt + .seconds(4) { return false }
             } else {
                 settledAt = nil
             }
-
-            if clock.now >= overallDeadline || Task.isCancelled {
-                return !settled
-            }
-
+            if clock.now >= overallDeadline || Task.isCancelled { return !settled }
             let nextDeadline = settledAt.map { min(overallDeadline, $0 + .seconds(4)) } ?? overallDeadline
             await waitForStateChange(until: nextDeadline, clock: clock)
         }
     }
 
     private func settlementStatus(for ids: [UUID]) -> (settled: Bool, remoteDone: Bool) {
-        var allSettled = true
-        var allRemoteDone = true
-        for id in ids {
-            guard tunnels.contains(where: { $0.id == id }) else { continue }
-            let currentState = states[id] ?? .idle
-            switch currentState {
-            case .connected:
-                if (remoteStatus[id] ?? .unknown) == .unknown {
-                    allRemoteDone = false
-                }
-            case .idle, .failed:
-                break
-            case .connecting, .reconnecting:
-                allSettled = false
+        var settled = true, remoteDone = true
+        for id in ids where tunnels.contains(where: { $0.id == id }) {
+            switch states[id] ?? .idle {
+            case .connected: if (remoteStatus[id] ?? .unknown) == .unknown { remoteDone = false }
+            case .idle, .failed: break
+            case .connecting, .reconnecting: settled = false
             }
         }
-        return (allSettled, allRemoteDone)
+        return (settled, remoteDone)
     }
 
     private func waitForStateChange(until deadline: ContinuousClock.Instant, clock: ContinuousClock) async {
-        let waiterID = UUID()
-        let box = WaiterBox()
+        guard !Task.isCancelled else { return }
+        let id = UUID()
         await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                waiters[waiterID] = { [weak self] in
-                    self?.waiters.removeValue(forKey: waiterID)
-                    box.wake()
-                }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 let sleepTask = Task { @MainActor [weak self] in
                     try? await clock.sleep(until: deadline, tolerance: nil)
-                    self?.waiters.removeValue(forKey: waiterID)
-                    box.wake()
+                    self?.wakeWaiter(id)
                 }
-                if !box.arm(continuation: continuation, sleepTask: sleepTask) {
-                    waiters.removeValue(forKey: waiterID)
-                    sleepTask.cancel()
-                    continuation.resume()
-                }
+                waiters[id] = (cont, sleepTask)
             }
         } onCancel: {
-            box.wake()
-            Task { @MainActor [weak self] in
-                self?.waiters.removeValue(forKey: waiterID)
-            }
+            Task { @MainActor [weak self] in self?.wakeWaiter(id) }
         }
     }
 
-    private func notifyWaiters() {
-        guard !waiters.isEmpty else { return }
-        let current = Array(waiters.values)
-        waiters.removeAll()
-        current.forEach { $0() }
+    private func wakeWaiter(_ id: UUID) {
+        guard let (cont, sleepTask) = waiters.removeValue(forKey: id) else { return }
+        sleepTask.cancel()
+        cont.resume()
     }
+
+    private func notifyWaiters() { Array(waiters.keys).forEach(wakeWaiter) }
 
     // MARK: Process lifecycle
 
     private func start(_ tunnel: Tunnel) {
         let id = tunnel.id
-        guard processes[id] == nil else { return }
+        guard runtime[id]?.process == nil else { return }
         guard let port = choosePort(for: tunnel) else {
             fail(tunnel, "Local port \(tunnel.localPort) is already in use.")
             return
@@ -398,13 +305,9 @@ final class TunnelManager {
         let stderr = OutputTail { [weak self, weak process] line in
             guard line.contains("open failed: connect failed:") else { return }
             Task { @MainActor in
-                guard let self,
-                      let process,
-                      self.processes[id] === process,
-                      self.states[id] == .connected else { return }
-                if self.remoteStatus[id] != .notListening {
-                    self.remoteStatus[id] = .notListening
-                }
+                guard let self, let process, self.runtime[id]?.process === process,
+                      self.states[id] == .connected, self.remoteStatus[id] != .notListening else { return }
+                self.remoteStatus[id] = .notListening
             }
         }
         process.executableURL = sshExecutable
@@ -424,23 +327,46 @@ final class TunnelManager {
             fail(tunnel, error.localizedDescription)
             return
         }
+
         let pid = process.processIdentifier
         pidRegistry.add(pid)
         trackWatchdog(pid: pid)
-        outputTails[id] = stderr
-        processes[id] = process
+        var rt = runtime[id] ?? Runtime()
+        rt.process = process
+        rt.stderr = stderr
+        rt.waitTask?.cancel()
+        rt.waitTask = Task { [weak self] in await self?.waitUntilListening(tunnel, port: port, process: process) }
+        runtime[id] = rt
+
         localPorts[id] = port
-        states[id] = retrying.contains(id) ? .reconnecting : .connecting
+        states[id] = rt.retrying ? .reconnecting : .connecting
         remoteStatus[id] = nil
         connectedSince[id] = nil
-
-        waitTasks[id]?.cancel()
-        waitTasks[id] = Task { [weak self] in
-            await self?.waitUntilListening(tunnel, port: port, process: process)
-        }
     }
 
-    // MARK: Shared watchdog and traffic monitor
+    private func tearDownProcess(id: UUID) {
+        cancelRetry(id)
+        runtime[id]?.waitTask?.cancel()
+        runtime[id]?.waitTask = nil
+        runtime[id]?.recheckToken = 0
+        runtime[id]?.stderr?.close()
+        runtime[id]?.stderr = nil
+        if let proc = runtime[id]?.process {
+            runtime[id]?.process = nil
+            let pid = proc.processIdentifier
+            pidRegistry.remove(pid)
+            untrackWatchdog(pid: pid)
+            proc.terminate()
+        }
+        stopTrafficMonitoring(id: id)
+        runtime[id]?.counter = TrafficCounter()
+        traffic[id] = nil
+        localPorts[id] = nil
+        remoteStatus[id] = nil
+        connectedSince[id] = nil
+    }
+
+    // MARK: Shared watchdog & traffic monitor
 
     private func trackWatchdog(pid: Int32) {
         guard pid > 0 else { return }
@@ -450,9 +376,7 @@ final class TunnelManager {
             do {
                 let wd = try Watchdog()
                 watchdog = wd
-                for activePID in trackedWatchdogPIDs {
-                    wd.track(activePID)
-                }
+                trackedWatchdogPIDs.forEach(wd.track)
             } catch {
                 watchdog = nil
                 NSLog("LabTunnel: could not start watchdog: \(error)")
@@ -475,12 +399,10 @@ final class TunnelManager {
         monitorRestartTask?.cancel()
         monitorRestartTask = nil
         pidToTunnel[pid] = id
-        var counter = counters[id] ?? TrafficCounter()
-        counter.sample(up: 0, down: 0, monotonicSeconds: ProcessInfo.processInfo.systemUptime)
-        counters[id] = counter
-        if traffic[id] != counter.current {
-            traffic[id] = counter.current
-        }
+        var rt = runtime[id] ?? Runtime()
+        rt.counter.sample(up: 0, down: 0, at: ProcessInfo.processInfo.systemUptime)
+        runtime[id] = rt
+        if traffic[id] != rt.counter.current { traffic[id] = rt.counter.current }
         ensureTrafficMonitorRunning()
         trafficMonitor?.track(pid: pid)
     }
@@ -491,34 +413,23 @@ final class TunnelManager {
         guard let monitor = TrafficMonitor(
             onSamples: { [weak self] batch in
                 let now = ProcessInfo.processInfo.systemUptime
-                Task { @MainActor in
-                    self?.handleTrafficSamples(batch, monotonicSeconds: now)
-                }
+                Task { @MainActor in self?.handleTrafficSamples(batch, monotonicSeconds: now) }
             },
-            onUnexpectedExit: { [weak self] in
-                Task { @MainActor in
-                    self?.handleTrafficMonitorExit(id: monitorID)
-                }
-            }
+            onUnexpectedExit: { [weak self] in Task { @MainActor in self?.handleTrafficMonitorExit(id: monitorID) } }
         ) else { return }
         trafficMonitor = monitor
         trafficMonitorID = monitorID
         trackWatchdog(pid: monitor.processIdentifier)
-        for pid in pidToTunnel.keys {
-            monitor.track(pid: pid)
-        }
+        pidToTunnel.keys.forEach(monitor.track)
     }
 
     private func stopTrafficMonitoring(id: UUID) {
-        let removedPIDs = pidToTunnel.compactMap { $0.value == id ? $0.key : nil }
-        for pid in removedPIDs {
+        for pid in pidToTunnel.compactMap({ $0.value == id ? $0.key : nil }) {
             pidToTunnel.removeValue(forKey: pid)
             trafficMonitor?.untrack(pid: pid)
         }
-        counters[id]?.endSession()
-        if let next = counters[id]?.current, traffic[id] != next {
-            traffic[id] = next
-        }
+        runtime[id]?.counter.endSession()
+        if let next = runtime[id]?.counter.current, traffic[id] != next { traffic[id] = next }
         if pidToTunnel.isEmpty {
             monitorRestartTask?.cancel()
             monitorRestartTask = nil
@@ -535,17 +446,11 @@ final class TunnelManager {
         guard trafficMonitor != nil else { return }
         for (pid, sample) in batch {
             guard let id = pidToTunnel[pid] else { continue }
-            let previousDown = counters[id]?.current.down ?? 0
-            var counter = counters[id] ?? TrafficCounter()
-            counter.sample(up: sample.up, down: sample.down, monotonicSeconds: monotonicSeconds)
-            counters[id] = counter
-            let next = counter.current
-            if traffic[id] != next {
-                traffic[id] = next
-            }
-            if remoteStatus[id] == .notListening && next.down > previousDown {
-                remoteStatus[id] = .listening
-            }
+            let previousDown = runtime[id]?.counter.current.down ?? 0
+            runtime[id, default: Runtime()].counter.sample(up: sample.up, down: sample.down, at: monotonicSeconds)
+            let next = runtime[id]!.counter.current
+            if traffic[id] != next { traffic[id] = next }
+            if remoteStatus[id] == .notListening && next.down > previousDown { remoteStatus[id] = .listening }
         }
     }
 
@@ -556,103 +461,94 @@ final class TunnelManager {
         untrackWatchdog(pid: exited.processIdentifier)
         guard !pidToTunnel.isEmpty else { return }
         for id in Set(pidToTunnel.values) {
-            counters[id]?.endSession()
-            if let next = counters[id]?.current, traffic[id] != next {
-                traffic[id] = next
-            }
+            runtime[id]?.counter.pauseRates()
+            if let next = runtime[id]?.counter.current, traffic[id] != next { traffic[id] = next }
         }
         monitorRestartTask?.cancel()
         monitorRestartTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled, let self else { return }
             self.monitorRestartTask = nil
-            guard !self.pidToTunnel.isEmpty else { return }
-            self.ensureTrafficMonitorRunning()
+            if !self.pidToTunnel.isEmpty { self.ensureTrafficMonitorRunning() }
         }
     }
 
-    /// The preferred local port if free, else the next free one when the entry allows it.
-    /// Ports claimed by our other tunnels count as taken even before ssh has bound them.
     private func choosePort(for tunnel: Tunnel) -> Int? {
-        let claimed = Set(processes.keys.filter { $0 != tunnel.id }.compactMap { localPorts[$0] })
+        let claimed = Set(runtime.keys.filter { $0 != tunnel.id && runtime[$0]?.process != nil }.compactMap { localPorts[$0] })
         if !claimed.contains(tunnel.localPort) && !isLocalPortInUse(tunnel.localPort) { return tunnel.localPort }
-        guard tunnel.useFreePortIfBusy else { return nil }
-        return firstFreePort(from: tunnel.localPort + 1, skipping: claimed)
+        return tunnel.useFreePortIfBusy ? firstFreePort(from: tunnel.localPort + 1, skipping: claimed) : nil
     }
 
     private func waitUntilListening(_ tunnel: Tunnel, port: Int, process: Process) async {
-        let pid = process.processIdentifier
-        let initialDelaysMs = [25, 50, 100, 150]
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(12)
+        let id = tunnel.id, pid = process.processIdentifier
+        let delays = [25, 50, 100, 150]
+        let clock = ContinuousClock(), deadline = clock.now + .seconds(12)
         var step = 0
 
         while true {
-            guard !Task.isCancelled, processes[tunnel.id] === process else { return }
+            guard !Task.isCancelled, runtime[id]?.process === process else { return }
             if isProcessListening(pid: pid, port: port) {
-                waitTasks[tunnel.id] = nil
-                states[tunnel.id] = .connected
-                connectedSince[tunnel.id] = Date()
-                retrying.remove(tunnel.id)
-                attempts[tunnel.id] = nil
-                startTrafficMonitoring(id: tunnel.id, pid: pid)
+                runtime[id]?.waitTask = nil
+                states[id] = .connected
+                connectedSince[id] = Date()
+                runtime[id]?.retrying = false
+                runtime[id]?.attempts = 0
+                startTrafficMonitoring(id: id, pid: pid)
                 recheckRemote(tunnel)
                 return
             }
             if clock.now >= deadline { break }
-            let delayMs = step < initialDelaysMs.count ? initialDelaysMs[step] : 200
+            try? await Task.sleep(for: .milliseconds(step < delays.count ? delays[step] : 200))
             step += 1
-            try? await Task.sleep(for: .milliseconds(delayMs))
         }
 
-        guard !Task.isCancelled, processes[tunnel.id] === process else { return }
-        waitTasks[tunnel.id] = nil
-        if retrying.contains(tunnel.id) {
-            process.terminate()  // processExited schedules the next retry
+        guard !Task.isCancelled, runtime[id]?.process === process else { return }
+        runtime[id]?.waitTask = nil
+        if runtime[id]?.retrying == true {
+            process.terminate()
         } else {
-            disconnect(tunnel)
-            states[tunnel.id] = .failed("Timed out waiting for the tunnel.")
+            tearDownProcess(id: id)
+            states[id] = .failed("Timed out waiting for the tunnel.")
         }
     }
 
     private func processExited(_ process: Process, id: UUID, stderr: String) {
+        // Verify ownership before touching pidRegistry/watchdog so deliberate teardown spares recycled PIDs.
+        guard runtime[id]?.process === process else { return }
         let pid = process.processIdentifier
         pidRegistry.remove(pid)
         untrackWatchdog(pid: pid)
-        // Ignore exits we caused ourselves via disconnect().
-        guard processes[id] === process else { return }
-        processes[id] = nil
-        waitTasks.removeValue(forKey: id)?.cancel()
-        outputTails.removeValue(forKey: id)?.close()
+        runtime[id]?.process = nil
+        runtime[id]?.waitTask?.cancel()
+        runtime[id]?.waitTask = nil
+        runtime[id]?.stderr?.close()
+        runtime[id]?.stderr = nil
+        runtime[id]?.recheckToken = 0
         connectedSince[id] = nil
         remoteStatus[id] = nil
-        stopTrafficMonitoring(id: id)  // totals stay, so a reconnect keeps counting from where it left off
-        if states[id] == .connected { retrying.insert(id) }
+        stopTrafficMonitoring(id: id)
+        if states[id] == .connected { runtime[id, default: Runtime()].retrying = true }
 
         let message = OutputTail.extractError(from: stderr) ?? "Connection closed."
-        if let tunnel = tunnels.first(where: { $0.id == id }) {
-            fail(tunnel, message)
-        }
+        if let tunnel = tunnels.first(where: { $0.id == id }) { fail(tunnel, message) }
     }
 
-    /// Reports a failure, or schedules a retry if the tunnel is in auto-reconnect mode.
     private func fail(_ tunnel: Tunnel, _ message: String) {
         let id = tunnel.id
-        guard retrying.contains(id) else {
+        guard runtime[id]?.retrying == true else {
             states[id] = .failed(message)
             localPorts[id] = nil
             return
         }
-        let attempt = (attempts[id] ?? 0) + 1
-        attempts[id] = attempt
+        let attempt = (runtime[id]?.attempts ?? 0) + 1
+        runtime[id, default: Runtime()].attempts = attempt
         states[id] = .reconnecting
-        // 1s, 2s, 4s, 8s, 16s, then every 30s.
         let delay = min(30, 1 << min(attempt - 1, 5))
-        retryTasks[id]?.cancel()
-        retryTasks[id] = Task { [weak self] in
+        runtime[id]?.retryTask?.cancel()
+        runtime[id]?.retryTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
-            self.retryTasks[id] = nil
+            self.runtime[id]?.retryTask = nil
             guard self.states[id] == .reconnecting,
                   let current = self.tunnels.first(where: { $0.id == id }) else { return }
             self.start(current)
@@ -660,56 +556,45 @@ final class TunnelManager {
     }
 
     private func cancelRetry(_ id: UUID) {
-        retrying.remove(id)
-        attempts[id] = nil
-        retryTasks.removeValue(forKey: id)?.cancel()
-    }
-
-    /// After sleep the old SSH sessions are usually dead but won't notice for ~45s.
-    /// Kill them now and wake any sleeping retries immediately.
-    private func restartAfterWake() {
-        restartAfterNetworkRecovery()
+        runtime[id]?.retrying = false
+        runtime[id]?.attempts = 0
+        runtime[id]?.retryTask?.cancel()
+        runtime[id]?.retryTask = nil
     }
 
     private func handleNetworkPathChange(_ path: NWPath) {
-        let newStatus = path.status
-        let newInterface = path.availableInterfaces.first?.type
+        let status = path.status
+        let iface = path.availableInterfaces.first?.type
         defer {
-            lastPathStatus = newStatus
-            lastInterfaceType = newInterface
+            lastPathStatus = status
+            lastInterfaceType = iface
         }
-        guard let previousStatus = lastPathStatus else { return }
-
-        if previousStatus != .satisfied && newStatus == .satisfied {
+        guard let prev = lastPathStatus else { return }
+        if prev != .satisfied && status == .satisfied {
             restartAfterNetworkRecovery()
-        } else if previousStatus == .satisfied && newStatus == .satisfied && newInterface != lastInterfaceType {
+        } else if prev == .satisfied && status == .satisfied && iface != lastInterfaceType {
             wakeSleepingReconnects()
-            for tunnel in tunnels where state(of: tunnel) == .connected {
-                recheckRemote(tunnel)
-            }
+            tunnels.filter { state(of: $0) == .connected }.forEach(recheckRemote)
         }
     }
 
     private func restartAfterNetworkRecovery() {
-        for (id, process) in processes where states[id]?.isActive == true {
-            retrying.insert(id)
-            process.terminate()
+        for (id, rt) in runtime where rt.process != nil && states[id]?.isActive == true {
+            if states[id] == .connected { runtime[id]?.retrying = true }
+            rt.stderr?.close()
+            rt.process?.terminate()
         }
         wakeSleepingReconnects()
     }
 
     private func wakeSleepingReconnects() {
-        let sleepingIDs = Array(retryTasks.keys)
-        for id in sleepingIDs {
-            retryTasks.removeValue(forKey: id)?.cancel()
-            attempts[id] = 0
-            if let current = tunnels.first(where: { $0.id == id }), processes[id] == nil {
-                start(current)
-            }
+        for (id, rt) in runtime where rt.retryTask != nil {
+            rt.retryTask?.cancel()
+            runtime[id]?.retryTask = nil
+            runtime[id]?.attempts = 0
+            if let current = tunnels.first(where: { $0.id == id }), runtime[id]?.process == nil { start(current) }
         }
     }
-
-    // MARK: Persistence
 
     private func load() {
         guard let data = try? Data(contentsOf: storeURL),
@@ -719,43 +604,12 @@ final class TunnelManager {
 
     private func persist() {
         do {
-            try FileManager.default.createDirectory(
-                at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(tunnels).write(to: storeURL, options: .atomic)
         } catch {
             NSLog("LabTunnel: could not save tunnels: \(error)")
         }
-    }
-}
-
-private final class WaiterBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Void, Never>?
-    private var sleepTask: Task<Void, Never>?
-    private var woken = false
-
-    func arm(continuation: CheckedContinuation<Void, Never>, sleepTask: Task<Void, Never>) -> Bool {
-        lock.withLock {
-            if woken { return false }
-            self.continuation = continuation
-            self.sleepTask = sleepTask
-            return true
-        }
-    }
-
-    func wake() {
-        let (cont, task) = lock.withLock { () -> (CheckedContinuation<Void, Never>?, Task<Void, Never>?) in
-            if woken { return (nil, nil) }
-            woken = true
-            let c = continuation
-            let t = sleepTask
-            continuation = nil
-            sleepTask = nil
-            return (c, t)
-        }
-        task?.cancel()
-        cont?.resume()
     }
 }

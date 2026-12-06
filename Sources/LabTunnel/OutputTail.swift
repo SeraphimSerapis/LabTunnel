@@ -1,14 +1,7 @@
 import Foundation
 
-/// Drains a child process's output pipe as data arrives and keeps only the last `limit` bytes.
-///
-/// A pipe buffers 64 KB. A child whose pipe nobody reads blocks on its next write once that
-/// buffer fills. `ssh` logs a line for every forwarded connection the remote side refuses,
-/// so a tunnel pointed at a stopped service froze after roughly a thousand attempts while
-/// still showing as connected. Reading continuously prevents that, and the size cap keeps
-/// memory flat for a tunnel that runs for weeks.
+/// Continuously drains a child process pipe to prevent 64 KB pipe stalls, keeping only the tail.
 final class OutputTail: @unchecked Sendable {
-    /// Hand this to `Process.standardError` (or `standardOutput`) before `run()`.
     let pipe = Pipe()
     private let limit: Int
     private let onLine: (@Sendable (String) -> Void)?
@@ -36,67 +29,43 @@ final class OutputTail: @unchecked Sendable {
     }
 
     private func append(_ chunk: Data) {
-        var linesToEmit: [String] = []
-        lock.lock()
-        buffer.append(chunk)
-        if buffer.count > limit * 2 {
-            buffer = Data(buffer.suffix(limit))
-        }
-        if onLine != nil {
+        let linesToEmit: [String] = lock.withLock {
+            buffer.append(chunk)
+            if buffer.count > limit * 2 { buffer = Data(buffer.suffix(limit)) }
+            guard onLine != nil else { return [] }
+
             lineBuffer.append(chunk)
-            var searchStart = lineBuffer.startIndex
-            while let newlineIndex = lineBuffer[searchStart...].firstIndex(of: 0x0A) {
-                var lineEnd = newlineIndex
-                if lineEnd > searchStart && lineBuffer[lineBuffer.index(before: lineEnd)] == 0x0D {
-                    lineEnd = lineBuffer.index(before: lineEnd)
-                }
-                linesToEmit.append(String(decoding: lineBuffer[searchStart..<lineEnd], as: UTF8.self))
-                searchStart = lineBuffer.index(after: newlineIndex)
+            var lines: [String] = []
+            var start = lineBuffer.startIndex
+            while let nl = lineBuffer[start...].firstIndex(of: 0x0A) {
+                var end = nl
+                if end > start && lineBuffer[lineBuffer.index(before: end)] == 0x0D { end = lineBuffer.index(before: end) }
+                lines.append(String(decoding: lineBuffer[start..<end], as: UTF8.self))
+                start = lineBuffer.index(after: nl)
             }
-            if searchStart > lineBuffer.startIndex {
-                lineBuffer.removeSubrange(lineBuffer.startIndex..<searchStart)
-            }
-            if lineBuffer.count > limit {
-                lineBuffer = Data(lineBuffer.suffix(limit))
-            }
+            if start > lineBuffer.startIndex { lineBuffer.removeSubrange(lineBuffer.startIndex..<start) }
+            if lineBuffer.count > limit { lineBuffer = Data(lineBuffer.suffix(limit)) }
+            return lines
         }
-        lock.unlock()
-
-        if let onLine {
-            for line in linesToEmit {
-                onLine(line)
-            }
-        }
+        if let onLine { linesToEmit.forEach(onLine) }
     }
 
-    /// Stops draining the pipe and unblocks any `text(waitingUpTo:)` caller. Idempotent.
     func close() {
-        lock.lock()
-        let shouldSignal = !isClosed
-        if shouldSignal {
+        let shouldSignal = lock.withLock { () -> Bool in
+            let first = !isClosed
             isClosed = true
+            return first
         }
-        lock.unlock()
         pipe.fileHandleForReading.readabilityHandler = nil
-        if shouldSignal {
-            closed.signal()
-        }
+        if shouldSignal { closed.signal() }
     }
 
-    /// Waits until every writer has closed the pipe, then returns what was kept.
-    /// The timeout covers a grandchild, such as a `ProxyCommand`, that inherited the pipe and
-    /// outlives the process we started.
     func text(waitingUpTo timeout: DispatchTimeInterval = .seconds(2)) -> String {
-        if closed.wait(timeout: .now() + timeout) == .timedOut {
-            close()
-        }
-        lock.lock()
-        let slice = Data(buffer.suffix(limit))
-        lock.unlock()
+        if closed.wait(timeout: .now() + timeout) == .timedOut { close() }
+        let slice = lock.withLock { Data(buffer.suffix(limit)) }
         return String(decoding: slice, as: UTF8.self)
     }
 
-    /// Picks the most informative error line from `ssh` stderr, skipping empty lines and pure `@` banners.
     static func extractError(from stderr: String) -> String? {
         let trimSet = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\r"))
         let lines = stderr.split(whereSeparator: \.isNewline)
@@ -104,22 +73,13 @@ final class OutputTail: @unchecked Sendable {
             .filter { !$0.isEmpty && !$0.allSatisfy { $0 == "@" } }
         guard let last = lines.last else { return nil }
 
-        let genericEndings: Set<String> = [
-            "Could not request local forwarding.",
-            "Connection closed.",
-        ]
-        if genericEndings.contains(last) {
-            let specificCauses = [
-                "Address already in use",
-                "Permission denied",
-                "Host key verification failed",
-                "Could not resolve hostname",
-                "Connection refused",
-                "Connection timed out",
+        let generic: Set<String> = ["Could not request local forwarding.", "Connection closed."]
+        if generic.contains(last) {
+            let causes = [
+                "Address already in use", "Permission denied", "Host key verification failed",
+                "Could not resolve hostname", "Connection refused", "Connection timed out",
             ]
-            if let specific = lines.dropLast().last(where: { line in
-                specificCauses.contains { line.contains($0) }
-            }) {
+            if let specific = lines.dropLast().last(where: { line in causes.contains { line.contains($0) } }) {
                 return specific
             }
         }

@@ -1,9 +1,6 @@
 import Foundation
 import LabTunnelControl
 
-/// Serves the control protocol on a Unix socket so the CLI and agents can drive the app.
-/// The socket is `0600` inside the user's Application Support folder, so only this user
-/// can connect.
 @MainActor
 final class ControlServer {
     enum Failure: Error, CustomStringConvertible {
@@ -22,13 +19,11 @@ final class ControlServer {
     }
 
     func start() throws {
-        // Don't steal the socket from a live instance. A stale file from a crash is replaced.
         if ControlClient(socketURL: socketURL).isRunning() { throw Failure.alreadyRunning }
         let directory = socketURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let standardizedDir = directory.standardizedFileURL.path
         let resolvedDir = directory.resolvingSymlinksInPath().path
-        if standardizedDir != "/tmp" && standardizedDir != "/private/tmp" && resolvedDir != "/private/tmp" {
+        if resolvedDir != "/tmp" && resolvedDir != "/private/tmp" {
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         }
         let fd = try UnixSocket.listen(path: socketURL.path)
@@ -40,10 +35,7 @@ final class ControlServer {
             guard client >= 0 else { return }
             UnixSocket.configure(client, timeoutSeconds: 3)
             queue.async { [weak self] in
-                guard let self else {
-                    close(client)
-                    return
-                }
+                guard let self else { close(client); return }
                 self.serve(client)
             }
         }
@@ -53,44 +45,39 @@ final class ControlServer {
     }
 
     func stop() {
-        listenSource?.cancel()
+        guard let source = listenSource else { return }
         listenSource = nil
+        source.cancel()
         unlink(socketURL.path)
     }
 
     private nonisolated func serve(_ client: Int32) {
-        guard let line = UnixSocket.readLine(client) else {
+        guard let line = UnixSocket.readLine(client) else { close(client); return }
+        guard let request = try? JSONDecoder().decode(ControlRequest.self, from: line) else {
+            if let data = try? JSONEncoder().encode(ControlResponse.failure("usage", "Request is not valid JSON for this protocol.")) {
+                UnixSocket.writeLine(client, data)
+            }
             close(client)
             return
         }
 
-        guard let request = try? JSONDecoder().decode(ControlRequest.self, from: line) else {
-            let response = ControlResponse.failure("usage", "Request is not valid JSON for this protocol.")
-            if let payload = try? JSONEncoder().encode(response) {
-                UnixSocket.writeLine(client, payload)
-            }
+        if request.command == "ping" {
+            if let data = try? JSONEncoder().encode(ControlResponse.success([])) { UnixSocket.writeLine(client, data) }
             close(client)
             return
         }
 
         let queue = controlQueue
         Task { @MainActor [weak self] in
-            let response: ControlResponse
-            if let self {
-                if request.command == "wait" {
-                    response = await self.handleWait(request)
-                } else {
-                    response = self.handler.handle(request)
-                }
+            let response: ControlResponse = if let self {
+                request.command == "wait" ? await self.handleWait(request) : self.handler.handle(request)
             } else {
-                response = .failure("internal", "Server stopped.")
+                .failure("internal", "Server stopped.")
             }
             let payload = try? JSONEncoder().encode(response)
             queue.async {
                 defer { close(client) }
-                if let payload {
-                    UnixSocket.writeLine(client, payload)
-                }
+                if let payload { UnixSocket.writeLine(client, payload) }
             }
         }
     }
@@ -98,14 +85,14 @@ final class ControlServer {
     private func handleWait(_ request: ControlRequest) async -> ControlResponse {
         do {
             let ids = try handler.resolvedIDs(for: request)
-            let timeout = max(0.0, request.timeout ?? 20.0)
+            let raw = request.timeout ?? 20.0
+            let timeout = raw.isFinite ? min(max(0.0, raw), 86_400.0) : 20.0
             let timedOut = await handler.manager.waitForSettlement(ids: ids, timeout: timeout)
-            let freshStatuses = handler.statuses(for: ids)
             return ControlResponse(
                 ok: true,
                 error: timedOut ? "Timed out waiting for the tunnel to connect." : nil,
                 code: timedOut ? "timeout" : nil,
-                tunnels: freshStatuses
+                tunnels: handler.statuses(for: ids)
             )
         } catch {
             return handler.errorResponse(for: error)

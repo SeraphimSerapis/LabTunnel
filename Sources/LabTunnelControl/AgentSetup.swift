@@ -1,23 +1,11 @@
 import Foundation
 
-/// Makes the CLI and the agent skill available to the current user.
-///
-/// - `~/.local/bin/labtunnel` becomes a symlink to the helper inside the app bundle.
-/// - `~/.agents/skills/labtunnel/SKILL.md` becomes a copy of the skill shipped in the bundle.
 public enum AgentSetup {
-    public struct Installed: Equatable {
-        public let cliLink: URL
-        public let skillFile: URL
-    }
+    public struct Installed: Equatable { public let cliLink, skillFile: URL }
 
     public struct Status: Equatable {
-        public let cliInstalled: Bool
-        public let cliMatchesBundle: Bool
-        public let skillInstalled: Bool
-        public let skillUpToDate: Bool
-        public let cliLink: URL
-        public let skillFile: URL
-
+        public let cliInstalled, cliMatchesBundle, skillInstalled, skillUpToDate: Bool
+        public let cliLink, skillFile: URL
         public var isComplete: Bool { cliInstalled && cliMatchesBundle && skillInstalled && skillUpToDate }
     }
 
@@ -26,67 +14,37 @@ public enum AgentSetup {
         init(_ description: String) { self.description = description }
     }
 
-    public static func helperURL(in appBundle: URL) -> URL {
-        appBundle.appendingPathComponent("Contents/Helpers/labtunnel")
-    }
+    public static func helperURL(in appBundle: URL) -> URL { appBundle.appendingPathComponent("Contents/Helpers/labtunnel") }
+    public static func skillSourceURL(in appBundle: URL) -> URL { appBundle.appendingPathComponent("Contents/Resources/skill/SKILL.md") }
 
-    public static func skillSourceURL(in appBundle: URL) -> URL {
-        appBundle.appendingPathComponent("Contents/Resources/skill/SKILL.md")
-    }
-
-    public static func status(
-        appBundle: URL?,
-        home: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) -> Status {
+    public static func status(appBundle: URL?, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Status {
         let fm = FileManager.default
         let cliLink = home.appendingPathComponent(".local/bin/labtunnel")
         let skillFile = home.appendingPathComponent(".agents/skills/labtunnel/SKILL.md")
-
         let linkType = try? fm.attributesOfItem(atPath: cliLink.path)[.type] as? FileAttributeType
         let resolvedCLI = cliLink.resolvingSymlinksInPath()
         let targetType = try? fm.attributesOfItem(atPath: resolvedCLI.path)[.type] as? FileAttributeType
         let cliInstalled = linkType == .typeSymbolicLink
             && targetType == .typeRegular
             && fm.isExecutableFile(atPath: resolvedCLI.path)
+        let cliMatches = appBundle.map {
+            cliInstalled && resolvedCLI.path == helperURL(in: $0).resolvingSymlinksInPath().path
+        } ?? cliInstalled
 
-        let cliMatchesBundle: Bool
-        if let appBundle {
-            let expected = helperURL(in: appBundle).resolvingSymlinksInPath()
-            cliMatchesBundle = cliInstalled && resolvedCLI.path == expected.path
-        } else {
-            cliMatchesBundle = cliInstalled
-        }
-
-        var isSkillDir: ObjCBool = false
-        let skillInstalled = fm.fileExists(atPath: skillFile.path, isDirectory: &isSkillDir) && !isSkillDir.boolValue
-
-        let skillUpToDate: Bool
-        if let appBundle {
-            if skillInstalled,
-               let installedData = try? Data(contentsOf: skillFile),
-               let bundleData = try? Data(contentsOf: skillSourceURL(in: appBundle)) {
-                skillUpToDate = installedData == bundleData
-            } else {
-                skillUpToDate = false
-            }
-        } else {
-            skillUpToDate = skillInstalled
-        }
+        var isDir: ObjCBool = false
+        let skillInstalled = fm.fileExists(atPath: skillFile.path, isDirectory: &isDir) && !isDir.boolValue
+        let skillUpToDate = appBundle.map {
+            skillInstalled && (try? Data(contentsOf: skillFile)) == (try? Data(contentsOf: skillSourceURL(in: $0)))
+        } ?? skillInstalled
 
         return Status(
-            cliInstalled: cliInstalled,
-            cliMatchesBundle: cliMatchesBundle,
-            skillInstalled: skillInstalled,
-            skillUpToDate: skillUpToDate,
-            cliLink: cliLink,
-            skillFile: skillFile
+            cliInstalled: cliInstalled, cliMatchesBundle: cliMatches,
+            skillInstalled: skillInstalled, skillUpToDate: skillUpToDate,
+            cliLink: cliLink, skillFile: skillFile
         )
     }
 
-    public static func install(
-        appBundle: URL,
-        home: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) throws -> Installed {
+    public static func install(appBundle: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> Installed {
         let fm = FileManager.default
         let helper = helperURL(in: appBundle)
         let skillSource = skillSourceURL(in: appBundle)
@@ -97,10 +55,9 @@ public enum AgentSetup {
             throw Failure("The skill file is missing from the app bundle (\(skillSource.path)). Rebuild and reinstall LabTunnel.")
         }
 
-        let binDirectory = home.appendingPathComponent(".local/bin")
-        let link = binDirectory.appendingPathComponent("labtunnel")
-        try fm.createDirectory(at: binDirectory, withIntermediateDirectories: true)
-        // Replace our own symlink, but never clobber a real file someone put there.
+        let binDir = home.appendingPathComponent(".local/bin")
+        let link = binDir.appendingPathComponent("labtunnel")
+        try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
         if let type = try? fm.attributesOfItem(atPath: link.path)[.type] as? FileAttributeType {
             guard type == .typeSymbolicLink else {
                 throw Failure("\(link.path) already exists and is not a symlink. Move it away and try again.")
@@ -109,12 +66,12 @@ public enum AgentSetup {
         }
         try fm.createSymbolicLink(at: link, withDestinationURL: helper)
 
-        let skillDirectory = home.appendingPathComponent(".agents/skills/labtunnel")
-        let skillFile = skillDirectory.appendingPathComponent("SKILL.md")
-        try fm.createDirectory(at: skillDirectory, withIntermediateDirectories: true)
-        if fm.fileExists(atPath: skillFile.path) { try fm.removeItem(at: skillFile) }
+        let skillDir = home.appendingPathComponent(".agents/skills/labtunnel")
+        let skillFile = skillDir.appendingPathComponent("SKILL.md")
+        try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
+        // Use lstat so a broken symlink at skillFile is removed before copying.
+        if (try? fm.attributesOfItem(atPath: skillFile.path)) != nil { try fm.removeItem(at: skillFile) }
         try fm.copyItem(at: skillSource, to: skillFile)
-
         return Installed(cliLink: link, skillFile: skillFile)
     }
 }
