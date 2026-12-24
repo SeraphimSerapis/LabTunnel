@@ -22,6 +22,7 @@ final class Watchdog: @unchecked Sendable {
     private let process = Process()
     private let lifeline = Pipe()
     private let lock = NSLock()
+    private let exited = DispatchSemaphore(value: 0)
     private var writeClosed = false
     private var stopped = false
 
@@ -34,7 +35,11 @@ final class Watchdog: @unchecked Sendable {
         process.standardInput = lifeline
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { [weak self] _ in self?.closeWriteEnd() }
+        let exited = self.exited
+        process.terminationHandler = { [weak self] _ in
+            self?.closeWriteEnd()
+            exited.signal()
+        }
         do {
             try process.run()
         } catch {
@@ -43,11 +48,6 @@ final class Watchdog: @unchecked Sendable {
             throw error
         }
         try? lifeline.fileHandleForReading.close()
-    }
-
-    convenience init(killing pids: [Int32]) throws {
-        try self.init()
-        pids.forEach(track)
     }
 
     func track(_ pid: Int32) { if pid > 0 { writeCommand("+\(pid)\n") } }
@@ -61,9 +61,9 @@ final class Watchdog: @unchecked Sendable {
             return true
         }
         guard shouldWait else { return }
-        let deadline = Date().addingTimeInterval(0.5)
-        while process.isRunning && Date() < deadline { usleep(2_000) }
-        if process.isRunning { process.terminate() }
+        if exited.wait(timeout: .now() + .milliseconds(500)) == .timedOut, process.isRunning {
+            process.terminate()
+        }
     }
 
     func waitUntilExit() { process.waitUntilExit() }
