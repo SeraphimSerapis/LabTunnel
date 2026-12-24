@@ -9,8 +9,9 @@ PROFILE=${NOTARY_PROFILE:-labtunnel}
 APP=build/LabTunnel.app
 ZIP=build/LabTunnel.zip
 
+trap 'rm -f "$ZIP"' EXIT
 ditto -c -k --keepParent "$APP" "$ZIP"
 xcrun notarytool submit "$ZIP" --keychain-profile "$PROFILE" --wait
-xcrun stapler staple "$APP"
 rm -f "$ZIP"
+xcrun stapler staple "$APP"
 spctl -a -vv -t exec "$APP"

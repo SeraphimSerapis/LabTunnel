@@ -19,12 +19,17 @@ strip -x "$APP/Contents/MacOS/LabTunnel" "$APP/Contents/Helpers/labtunnel"
 cp skills/labtunnel/SKILL.md "$APP/Contents/Resources/skill/SKILL.md"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-find_identity() {
-  { security find-identity -v -p codesigning | grep -F "$1" || true; } | head -1 | sed -E 's/.*"(.*)".*/\1/'
-}
-IDENTITY=${SIGN_IDENTITY:-$(find_identity "Developer ID Application")}
-IDENTITY=${IDENTITY:-$(find_identity "Apple Development")}
-IDENTITY=${IDENTITY:--}
+if [[ -n ${SIGN_IDENTITY:-} ]]; then
+  IDENTITY=$SIGN_IDENTITY
+else
+  IDENTITIES=$(security find-identity -v -p codesigning || true)
+  find_identity() {
+    printf '%s\n' "$IDENTITIES" | { grep -m 1 -F "$1" || true; } | sed -E 's/.*"(.*)".*/\1/'
+  }
+  IDENTITY=$(find_identity "Developer ID Application")
+  IDENTITY=${IDENTITY:-$(find_identity "Apple Development")}
+  IDENTITY=${IDENTITY:--}
+fi
 
 # A secure timestamp (needs network) is required for notarization; ad-hoc can't have one.
 TIMESTAMP=--timestamp
@@ -33,5 +38,9 @@ TIMESTAMP=--timestamp
 codesign --force --options runtime "$TIMESTAMP" --sign "$IDENTITY" "$APP/Contents/Helpers/labtunnel"
 codesign --force --options runtime "$TIMESTAMP" --sign "$IDENTITY" "$APP"
 codesign --verify --strict --verbose=1 "$APP"
-echo "Signed with: ${IDENTITY/#-/ad-hoc}"
+if [[ $IDENTITY == "-" ]]; then
+  echo "Signed with: ad-hoc"
+else
+  echo "Signed with: $IDENTITY"
+fi
 echo "Built $APP"

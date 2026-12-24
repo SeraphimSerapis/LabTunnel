@@ -80,7 +80,8 @@ labtunnel status [TUNNEL...] [--group G] [--json]
 labtunnel add --name Grafana --host homelab --remote-port 3000 --connect --json
 labtunnel update Grafana --local-port 4000
 labtunnel open Grafana [--no-connect] [--timeout 20]
-labtunnel connect|disconnect|recheck Grafana | --group G | --all
+labtunnel connect Grafana | --group G | --all [--no-wait] [--timeout 20]
+labtunnel disconnect|recheck Grafana | --group G | --all
 labtunnel remove Grafana
 labtunnel hosts | doctor | version [--json]
 ```

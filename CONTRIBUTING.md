@@ -10,7 +10,7 @@ Bug reports, fixes, and small features are welcome.
 
 ## Development setup
 
-Requires Apple silicon on macOS 14+ and Xcode 15+ (or Command Line Tools). See [README.md](README.md) for isolated dev runs and bundle scripts, and read [AGENTS.md](AGENTS.md) before modifying code.
+Requires Apple silicon on macOS 14+ and Xcode 15+ (or Command Line Tools). Read [AGENTS.md](AGENTS.md) for isolated dev runs, verification commands, and invariants before modifying code.
 
 ```sh
 swift build && swift test
