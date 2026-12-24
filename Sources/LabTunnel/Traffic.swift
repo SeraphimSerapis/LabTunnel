@@ -7,22 +7,32 @@ struct Traffic: Equatable {
     var upRate = 0.0, downRate = 0.0
 }
 
+struct TrafficSample: Equatable, Sendable {
+    var up: Int
+    var down: Int
+    /// Monotonic timestamp of the last frame seen for this PID before a suppressed idle gap.
+    var previousTime: TimeInterval? = nil
+}
+
 struct TrafficCounter {
     private var carried = (up: 0, down: 0)
     private var session = (up: 0, down: 0)
     private var lastTime: TimeInterval?
     private(set) var current = Traffic()
 
-    mutating func sample(up: Int, down: Int, at seconds: TimeInterval) {
+    mutating func sample(up: Int, down: Int, at seconds: TimeInterval, previousTime: TimeInterval? = nil) {
         let safeUp = max(0, up)
         let safeDown = max(0, down)
         var rates = (up: 0.0, down: 0.0)
-        if let prev = lastTime, seconds.isFinite, prev.isFinite, seconds > prev {
-            let dt = seconds - prev
-            if dt.isFinite, dt > 0 {
-                let upRate = safeUp > session.up ? Double(safeUp - session.up) / dt : 0.0
-                let downRate = safeDown > session.down ? Double(safeDown - session.down) / dt : 0.0
-                rates = (upRate.isFinite ? max(0, upRate) : 0, downRate.isFinite ? max(0, downRate) : 0)
+        if let last = lastTime, seconds.isFinite, last.isFinite {
+            let prev = if let previousTime, previousTime.isFinite { max(last, previousTime) } else { last }
+            if seconds > prev {
+                let dt = seconds - prev
+                if dt.isFinite, dt > 0 {
+                    let upRate = safeUp > session.up ? Double(safeUp - session.up) / dt : 0.0
+                    let downRate = safeDown > session.down ? Double(safeDown - session.down) / dt : 0.0
+                    rates = (upRate.isFinite ? max(0, upRate) : 0, downRate.isFinite ? max(0, downRate) : 0)
+                }
             }
         }
         session = (safeUp, safeDown)
@@ -77,7 +87,7 @@ enum TrafficFormat {
 struct TrafficStreamFilter {
     private static let headerBytes = Array(",bytes_in,bytes_out,".utf8)
     private var trackedPIDs: Set<Int32> = []
-    private var lastEmitted: [Int32: (up: Int, down: Int, zeroDeltaSent: Bool)] = [:]
+    private var lastEmitted: [Int32: (up: Int, down: Int, zeroDeltaSent: Bool, lastSeenAt: TimeInterval?)] = [:]
     private var pendingBytes: [UInt8] = []
 
     mutating func track(pid: Int32) {
@@ -91,14 +101,15 @@ struct TrafficStreamFilter {
         lastEmitted.removeValue(forKey: pid)
     }
 
-    mutating func ingest(_ data: Data) -> [[Int32: (up: Int, down: Int)]] {
+    mutating func ingest(_ data: Data, at seconds: TimeInterval = 0) -> [[Int32: TrafficSample]] {
+        let seenAt: TimeInterval? = seconds.isFinite ? seconds : nil
         pendingBytes.append(contentsOf: data)
         if pendingBytes.count > (1 << 20) {
             pendingBytes.removeAll(keepingCapacity: true)
             return []
         }
-        var frames: [[Int32: (up: Int, down: Int)]] = []
-        var batch: [Int32: (up: Int, down: Int)] = [:]
+        var frames: [[Int32: TrafficSample]] = []
+        var batch: [Int32: TrafficSample] = [:]
         var start = 0
         for i in 0..<pendingBytes.count where pendingBytes[i] == 0x0A {
             let end = (i > start && pendingBytes[i - 1] == 0x0D) ? i - 1 : i
@@ -112,14 +123,16 @@ struct TrafficStreamFilter {
                 let line = String(decoding: slice, as: UTF8.self)
                 if let parsed = TrafficMonitor.parse(line), trackedPIDs.contains(parsed.pid) {
                     if let prev = lastEmitted[parsed.pid], prev.up == parsed.up, prev.down == parsed.down {
-                        // Emit one zero-delta sample so rates decay to 0, then stay quiet while idle.
+                        // Emit one zero-delta sample so rates decay to 0, then stay quiet while idle
+                        // while advancing lastSeenAt so resumed bursts compute rates over the real interval.
                         if !prev.zeroDeltaSent {
-                            batch[parsed.pid] = (parsed.up, parsed.down)
-                            lastEmitted[parsed.pid] = (parsed.up, parsed.down, true)
+                            batch[parsed.pid] = TrafficSample(up: parsed.up, down: parsed.down)
                         }
+                        lastEmitted[parsed.pid] = (parsed.up, parsed.down, true, seenAt ?? prev.lastSeenAt)
                     } else {
-                        batch[parsed.pid] = (parsed.up, parsed.down)
-                        lastEmitted[parsed.pid] = (parsed.up, parsed.down, false)
+                        let baseline = lastEmitted[parsed.pid]?.zeroDeltaSent == true ? lastEmitted[parsed.pid]?.lastSeenAt : nil
+                        batch[parsed.pid] = TrafficSample(up: parsed.up, down: parsed.down, previousTime: baseline)
+                        lastEmitted[parsed.pid] = (parsed.up, parsed.down, false, seenAt)
                     }
                 }
             }
@@ -142,7 +155,7 @@ final class TrafficMonitor: @unchecked Sendable {
 
     init?(sampleIntervalSeconds: Int = 1,
           processName: String? = nil,
-          onSamples: @escaping @Sendable ([Int32: (up: Int, down: Int)]) -> Void,
+          onSamples: @escaping @Sendable ([Int32: TrafficSample], TimeInterval) -> Void,
           onUnexpectedExit: (@Sendable () -> Void)? = nil) {
         var master: Int32 = -1, slave: Int32 = -1
         guard openpty(&master, &slave, nil, nil, nil) == 0 else { return nil }
@@ -202,12 +215,13 @@ final class TrafficMonitor: @unchecked Sendable {
         if process.isRunning { process.terminate() }
     }
 
-    private func processChunk(_ data: Data, onSamples: @Sendable ([Int32: (up: Int, down: Int)]) -> Void) {
-        let frames: [[Int32: (up: Int, down: Int)]] = lock.withLock {
+    private func processChunk(_ data: Data, onSamples: @Sendable ([Int32: TrafficSample], TimeInterval) -> Void) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let frames: [[Int32: TrafficSample]] = lock.withLock {
             guard !stopped else { return [] }
-            return filter.ingest(data)
+            return filter.ingest(data, at: now)
         }
-        frames.forEach(onSamples)
+        for batch in frames { onSamples(batch, now) }
     }
 
     static func parse(_ line: String) -> (pid: Int32, up: Int, down: Int)? {

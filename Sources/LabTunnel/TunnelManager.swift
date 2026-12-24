@@ -443,9 +443,8 @@ final class TunnelManager {
         guard let monitor = TrafficMonitor(
             sampleIntervalSeconds: interval,
             processName: processName,
-            onSamples: { [weak self] batch in
-                let now = ProcessInfo.processInfo.systemUptime
-                Task { @MainActor in self?.handleTrafficSamples(batch, monotonicSeconds: now) }
+            onSamples: { [weak self] batch, now in
+                Task { @MainActor in self?.handleTrafficSamples(batch, id: monitorID, monotonicSeconds: now) }
             },
             onUnexpectedExit: { [weak self] in Task { @MainActor in self?.handleTrafficMonitorExit(id: monitorID) } }
         ) else { return }
@@ -481,12 +480,12 @@ final class TunnelManager {
         }
     }
 
-    private func handleTrafficSamples(_ batch: [Int32: (up: Int, down: Int)], monotonicSeconds: TimeInterval) {
-        guard trafficMonitor != nil else { return }
+    private func handleTrafficSamples(_ batch: [Int32: TrafficSample], id monitorID: UUID, monotonicSeconds: TimeInterval) {
+        guard trafficMonitorID == monitorID, trafficMonitor != nil else { return }
         for (pid, sample) in batch {
             guard let id = pidToTunnel[pid], var rt = runtime[id] else { continue }
             let previousDown = rt.counter.current.down
-            rt.counter.sample(up: sample.up, down: sample.down, at: monotonicSeconds)
+            rt.counter.sample(up: sample.up, down: sample.down, at: monotonicSeconds, previousTime: sample.previousTime)
             runtime[id] = rt
             let next = rt.counter.current
             if traffic[id] != next { traffic[id] = next }

@@ -234,7 +234,7 @@ final class ModelAndEngineTests: XCTestCase {
         XCTAssertFalse(TrafficFormat.summary(Traffic(up: 2048, down: 4096)).contains("/s"))
     }
 
-    func testTrafficCounterOverflowExtremeRatesAndIdleSuppression() {
+    func testTrafficCounterOverflowExtremeRatesAndIdleSuppression() throws {
         var c = TrafficCounter()
         c.sample(up: -10, down: -5, at: 1.0)
         XCTAssertEqual(c.current, Traffic(up: 0, down: 0, upRate: 0, downRate: 0))
@@ -288,18 +288,32 @@ final class ModelAndEngineTests: XCTestCase {
         XCTAssertEqual(f2[0][42]?.up, 500)
 
         // First unchanged frame emits once so rates decay to 0.
-        let f3 = filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,500,800,\n".utf8))
+        let f3 = filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,500,800,\n".utf8), at: 12.0)
         XCTAssertEqual(f3.count, 1)
         XCTAssertEqual(f3[0][42]?.up, 500)
+        XCTAssertNil(f3[0][42]?.previousTime)
 
-        // Subsequent unchanged frames are suppressed while idle.
-        XCTAssertTrue(filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,500,800,\n".utf8)).isEmpty)
-        XCTAssertTrue(filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,500,800,\n".utf8)).isEmpty)
+        // Subsequent unchanged frames are suppressed while advancing lastSeenAt.
+        XCTAssertTrue(filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,500,800,\n".utf8), at: 13.0).isEmpty)
+        XCTAssertTrue(filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,500,800,\n".utf8), at: 611.0).isEmpty)
 
-        // New delta emits immediately.
-        let f6 = filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,600,800,\n".utf8))
+        // New delta emits immediately with previousTime anchored to the last suppressed idle frame.
+        let f6 = filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,600500,800,\n".utf8), at: 612.0)
         XCTAssertEqual(f6.count, 1)
-        XCTAssertEqual(f6[0][42]?.up, 600)
+        XCTAssertEqual(f6[0][42]?.up, 600500)
+        XCTAssertEqual(f6[0][42]?.previousTime, 611.0)
+
+        // Verify resumed burst rate uses the 1s interval (600,000 B/s), not the 600s idle gap (1,000 B/s).
+        var burstCounter = TrafficCounter()
+        burstCounter.sample(up: 500, down: 800, at: 12.0)
+        let burst = try XCTUnwrap(f6[0][42])
+        burstCounter.sample(up: burst.up, down: burst.down, at: 612.0, previousTime: burst.previousTime)
+        XCTAssertEqual(burstCounter.current.upRate, 600_000, accuracy: 0.001)
+
+        // After pauseRates() (nettop restart), previousTime must not resurrect stale rate math.
+        burstCounter.pauseRates()
+        burstCounter.sample(up: 601_000, down: 800, at: 613.0, previousTime: 612.0)
+        XCTAssertEqual(burstCounter.current.upRate, 0)
 
         // Untracking and re-tracking resets idle suppression state.
         filter.untrack(pid: 42)
