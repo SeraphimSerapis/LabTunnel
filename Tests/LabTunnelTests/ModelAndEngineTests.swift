@@ -130,17 +130,44 @@ final class ModelAndEngineTests: XCTestCase {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(UInt16(lport)).bigEndian; addr.sin_addr.s_addr = inet_addr("127.0.0.1")
         _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(cli, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
-        close(accept(lfd, nil, nil)); usleep(50_000); close(cli); close(lfd); usleep(50_000)
+        let accepted = accept(lfd, nil, nil)
+        XCTAssertGreaterThanOrEqual(accepted, 0)
+        if accepted >= 0 { close(accepted) }
+        usleep(50_000); close(cli); close(lfd); usleep(50_000)
         XCTAssertFalse(isLocalPortInUse(lport))
 
         let pClosed = makeIPv4Listener(); serveOnce(pClosed.fd) { close($0) }
         XCTAssertEqual(probeRemoteListening(localPort: pClosed.port, timeoutMs: 400), false); close(pClosed.fd)
 
-        let pSilent = makeIPv4Listener(); serveOnce(pSilent.fd) { c in sleep(2); close(c) }
-        XCTAssertEqual(probeRemoteListening(localPort: pSilent.port, timeoutMs: 250), true); close(pSilent.fd)
+        let silentDone = DispatchSemaphore(value: 0)
+        let silentExited = DispatchSemaphore(value: 0)
+        let pSilent = makeIPv4Listener()
+        serveOnce(pSilent.fd) { c in
+            _ = silentDone.wait(timeout: .now() + .seconds(5))
+            close(c)
+            silentExited.signal()
+        }
+        let silentResult = probeRemoteListening(localPort: pSilent.port, timeoutMs: 250)
+        XCTAssertEqual(silentResult, true)
+        silentDone.signal()
+        if silentResult == true { XCTAssertEqual(silentExited.wait(timeout: .now() + .seconds(2)), .success) }
+        close(pSilent.fd)
 
-        let pSpeaks = makeIPv4Listener(); serveOnce(pSpeaks.fd) { c in var b: UInt8 = 65; send(c, &b, 1, 0); sleep(2); close(c) }
-        XCTAssertEqual(probeRemoteListening(localPort: pSpeaks.port, timeoutMs: 400), true); close(pSpeaks.fd)
+        let speaksDone = DispatchSemaphore(value: 0)
+        let speaksExited = DispatchSemaphore(value: 0)
+        let pSpeaks = makeIPv4Listener()
+        serveOnce(pSpeaks.fd) { c in
+            var b: UInt8 = 65
+            send(c, &b, 1, 0)
+            _ = speaksDone.wait(timeout: .now() + .seconds(5))
+            close(c)
+            speaksExited.signal()
+        }
+        let speaksResult = probeRemoteListening(localPort: pSpeaks.port, timeoutMs: 400)
+        XCTAssertEqual(speaksResult, true)
+        speaksDone.signal()
+        if speaksResult == true { XCTAssertEqual(speaksExited.wait(timeout: .now() + .seconds(2)), .success) }
+        close(pSpeaks.fd)
 
         let pMissing = makeIPv4Listener(); close(pMissing.fd)
         XCTAssertNil(probeRemoteListening(localPort: pMissing.port, timeoutMs: 200))
@@ -207,6 +234,97 @@ final class ModelAndEngineTests: XCTestCase {
         XCTAssertFalse(TrafficFormat.summary(Traffic(up: 2048, down: 4096)).contains("/s"))
     }
 
+    func testTrafficCounterOverflowExtremeRatesAndIdleSuppression() throws {
+        var c = TrafficCounter()
+        c.sample(up: -10, down: -5, at: 1.0)
+        XCTAssertEqual(c.current, Traffic(up: 0, down: 0, upRate: 0, downRate: 0))
+
+        c.sample(up: Int.max - 5, down: Int.max - 2, at: 2.0)
+        c.endSession()
+        c.sample(up: 100, down: 50, at: 3.0)
+        XCTAssertEqual(c.current.up, Int.max)
+        XCTAssertEqual(c.current.down, Int.max)
+        c.endSession()
+        c.sample(up: 10, down: 20, at: 4.0)
+        XCTAssertEqual(c.current.up, Int.max)
+        XCTAssertEqual(c.current.down, Int.max)
+
+        var badTime = TrafficCounter()
+        badTime.sample(up: 10, down: 20, at: .nan)
+        badTime.sample(up: 20, down: 40, at: .infinity)
+        badTime.sample(up: 30, down: 60, at: 5.0)
+        badTime.sample(up: 50, down: 80, at: 5.0)
+        XCTAssertEqual(badTime.current.upRate, 0)
+        XCTAssertEqual(badTime.current.downRate, 0)
+        badTime.sample(up: 60, down: 100, at: 4.0)
+        XCTAssertEqual(badTime.current.upRate, 0)
+        XCTAssertEqual(badTime.current.downRate, 0)
+
+        for extreme in [
+            Traffic(up: Int.min, down: -1, upRate: .nan, downRate: .infinity),
+            Traffic(up: Int.max, down: Int.max, upRate: -.infinity, downRate: 1e300),
+            Traffic(up: 10, down: 20, upRate: -1e300, downRate: Double(Int.max) * 2),
+        ] {
+            let text = TrafficFormat.summary(extreme)
+            XCTAssertFalse(text.isEmpty)
+        }
+        XCTAssertFalse(TrafficFormat.summary(Traffic(up: 0, down: 0, upRate: .nan, downRate: -.infinity)).contains("/s"))
+        XCTAssertTrue(TrafficFormat.summary(Traffic(up: 0, down: 0, upRate: .infinity, downRate: 1e300)).contains("/s"))
+
+        var filter = TrafficStreamFilter()
+        XCTAssertTrue(filter.ingest(Data(",bytes_in,bytes_out,\r\nssh.42,10,20,\r\n".utf8)).isEmpty)
+
+        filter.track(pid: 42)
+        // Split across a CRLF boundary and include an untracked process.
+        XCTAssertTrue(filter.ingest(Data(",bytes_in,bytes_out,\r\nother.99,1,2,\r\nssh.42,10".utf8)).isEmpty)
+        let f1 = filter.ingest(Data("0,200,\r\n".utf8))
+        XCTAssertEqual(f1.count, 1)
+        XCTAssertEqual(f1[0][42]?.up, 100)
+        XCTAssertEqual(f1[0][42]?.down, 200)
+        XCTAssertNil(f1[0][99])
+
+        let f2 = filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,500,800,\n".utf8))
+        XCTAssertEqual(f2.count, 1)
+        XCTAssertEqual(f2[0][42]?.up, 500)
+
+        // First unchanged frame emits once so rates decay to 0.
+        let f3 = filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,500,800,\n".utf8), at: 12.0)
+        XCTAssertEqual(f3.count, 1)
+        XCTAssertEqual(f3[0][42]?.up, 500)
+        XCTAssertNil(f3[0][42]?.previousTime)
+
+        // Subsequent unchanged frames are suppressed while advancing lastSeenAt.
+        XCTAssertTrue(filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,500,800,\n".utf8), at: 13.0).isEmpty)
+        XCTAssertTrue(filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,500,800,\n".utf8), at: 611.0).isEmpty)
+
+        // New delta emits immediately with previousTime anchored to the last suppressed idle frame.
+        let f6 = filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,600500,800,\n".utf8), at: 612.0)
+        XCTAssertEqual(f6.count, 1)
+        XCTAssertEqual(f6[0][42]?.up, 600500)
+        XCTAssertEqual(f6[0][42]?.previousTime, 611.0)
+
+        // Verify resumed burst rate uses the 1s interval (600,000 B/s), not the 600s idle gap (1,000 B/s).
+        var burstCounter = TrafficCounter()
+        burstCounter.sample(up: 500, down: 800, at: 12.0)
+        let burst = try XCTUnwrap(f6[0][42])
+        burstCounter.sample(up: burst.up, down: burst.down, at: 612.0, previousTime: burst.previousTime)
+        XCTAssertEqual(burstCounter.current.upRate, 600_000, accuracy: 0.001)
+
+        // After pauseRates() (nettop restart), previousTime must not resurrect stale rate math.
+        burstCounter.pauseRates()
+        burstCounter.sample(up: 601_000, down: 800, at: 613.0, previousTime: 612.0)
+        XCTAssertEqual(burstCounter.current.upRate, 0)
+
+        // Untracking and re-tracking resets idle suppression state.
+        filter.untrack(pid: 42)
+        XCTAssertTrue(filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,600,800,\n".utf8)).isEmpty)
+        filter.track(pid: 42)
+        XCTAssertEqual(filter.ingest(Data(",bytes_in,bytes_out,\nssh.42,600,800,\n".utf8)).count, 1)
+
+        // Oversized pending buffer without newline is dropped safely.
+        XCTAssertTrue(filter.ingest(Data(repeating: UInt8(ascii: "x"), count: (1 << 20) + 16)).isEmpty)
+    }
+
     // MARK: OutputTail, Watchdog & PIDRegistry
 
     func testOutputTailDrainsStreamsLinesAndExtractsErrors() throws {
@@ -225,8 +343,7 @@ final class ModelAndEngineTests: XCTestCase {
         let tail2 = OutputTail(limit: 12) { line in lines.withValue { $0.append(line) } }
         let writer = tail2.pipe.fileHandleForWriting
         try writer.write(contentsOf: Data("first\r\nsecond\n123456789012".utf8))
-        usleep(50_000)
-        XCTAssertEqual(lines.withValue { $0 }, ["first", "second"])
+        XCTAssertTrue(waitUntil { lines.withValue { $0 == ["first", "second"] } })
         XCTAssertEqual(tail2.text(waitingUpTo: .milliseconds(50)), "123456789012")
         XCTAssertNil(tail2.pipe.fileHandleForReading.readabilityHandler)
         try? writer.close()
@@ -247,17 +364,15 @@ final class ModelAndEngineTests: XCTestCase {
         wd.track(victim.processIdentifier); wd.track(victim.processIdentifier)
         wd.track(spared.processIdentifier); wd.untrack(spared.processIdentifier)
         let bystander = try spawnSleeper()
-        usleep(100_000)
 
         wd.simulateAppExit()
         XCTAssertTrue(waitUntil { !victim.isRunning })
         XCTAssertTrue(spared.isRunning && bystander.isRunning)
 
         let spared2 = try spawnSleeper()
-        let wd2 = try Watchdog(killing: [spared2.processIdentifier])
-        usleep(100_000)
+        let wd2 = try Watchdog()
+        wd2.track(spared2.processIdentifier)
         wd2.stop(); wd2.waitUntilExit(); wd2.simulateAppExit()
-        usleep(150_000)
         XCTAssertTrue(spared2.isRunning)
     }
 
@@ -275,7 +390,11 @@ final class ModelAndEngineTests: XCTestCase {
         }
         let unrelated = try spawnSSH([]), split = try spawnSSH(["-N", "-o", "ControlPath=none", "-L", "127.0.0.1:22998:127.0.0.1:22"]),
             joined = try spawnSSH(["-N", "-o", "ControlPath=none", "-L127.0.0.1:22997:127.0.0.1:22"])
-        usleep(250_000)
+        XCTAssertTrue(waitUntil {
+            PIDRegistry.isLabTunnelSSH(split.processIdentifier)
+                && PIDRegistry.isLabTunnelSSH(joined.processIdentifier)
+                && (PIDRegistry.arguments(of: unrelated.processIdentifier)?.contains("example.invalid") == true)
+        })
         XCTAssertTrue(PIDRegistry.isLabTunnelSSH(split.processIdentifier))
         XCTAssertTrue(PIDRegistry.isLabTunnelSSH(joined.processIdentifier))
         XCTAssertFalse(PIDRegistry.isLabTunnelSSH(unrelated.processIdentifier))

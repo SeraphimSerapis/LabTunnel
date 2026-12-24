@@ -14,7 +14,10 @@ public enum UnixSocket {
         return Failure("\(op): \(msg)")
     }
 
-    private static func withUnixAddress<T>(path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T) throws -> T {
+    static func withUnixAddress<T>(path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) throws -> T) throws -> T {
+        guard !path.isEmpty, !path.utf8.contains(0) else {
+            throw Failure("Socket path is invalid.")
+        }
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8CString)
@@ -25,15 +28,15 @@ public enum UnixSocket {
             bytes.withUnsafeBytes { dst.baseAddress!.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         }
         addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        return withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                body($0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        return try withUnsafePointer(to: &addr) {
+            try $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                try body($0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
     }
 
     public static func configure(_ fd: Int32, timeoutSeconds: Int) {
-        var timeout = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
+        var timeout = timeval(tv_sec: max(0, timeoutSeconds), tv_usec: 0)
         let size = socklen_t(MemoryLayout<timeval>.size)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, size)
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, size)
@@ -42,25 +45,27 @@ public enum UnixSocket {
     }
 
     public static func listen(path: String) throws -> Int32 {
-        unlink(path)
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw fail("socket") }
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-        guard (try withUnixAddress(path: path) { bind(fd, $0, $1) }) == 0 else { throw fail("bind \(path)", fd: fd) }
-        guard chmod(path, 0o600) == 0 else { throw fail("chmod \(path)", fd: fd, unlinkPath: path) }
-        guard Darwin.listen(fd, 16) == 0 else { throw fail("listen", fd: fd, unlinkPath: path) }
-        return fd
+        try withUnixAddress(path: path) { addr, len in
+            unlink(path)
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw fail("socket") }
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            guard bind(fd, addr, len) == 0 else { throw fail("bind \(path)", fd: fd) }
+            guard chmod(path, 0o600) == 0 else { throw fail("chmod \(path)", fd: fd, unlinkPath: path) }
+            guard Darwin.listen(fd, 16) == 0 else { throw fail("listen", fd: fd, unlinkPath: path) }
+            return fd
+        }
     }
 
     public static func connect(path: String, timeoutSeconds: Int = 10) throws -> Int32 {
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw fail("socket") }
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-        configure(fd, timeoutSeconds: timeoutSeconds)
-        guard (try withUnixAddress(path: path) { Darwin.connect(fd, $0, $1) }) == 0 else {
-            throw fail("connect \(path)", fd: fd)
+        try withUnixAddress(path: path) { addr, len in
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw fail("socket") }
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            configure(fd, timeoutSeconds: timeoutSeconds)
+            guard Darwin.connect(fd, addr, len) == 0 else { throw fail("connect \(path)", fd: fd) }
+            return fd
         }
-        return fd
     }
 
     public static func readLine(_ fd: Int32, maxBytes: Int = 1 << 20) -> Data? {
@@ -72,11 +77,13 @@ public enum UnixSocket {
             repeat { count = read(fd, &chunk, chunk.count) } while count < 0 && errno == EINTR
             if count < 0 { return nil }
             if count == 0 { return data.isEmpty ? nil : data }
+            let remaining = maxBytes - data.count
             if let nl = chunk[..<count].firstIndex(of: 0x0A) {
-                guard data.count + nl <= maxBytes else { return nil }
+                guard nl <= remaining else { return nil }
                 data.append(chunk, count: nl)
                 return data
             }
+            guard count <= remaining else { return nil }
             data.append(chunk, count: count)
         }
         return nil

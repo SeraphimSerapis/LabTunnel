@@ -2,8 +2,12 @@
 // Usage: swift scripts/make-icon.swift <output.iconset>   (scripts/make-icon.sh wraps this)
 import AppKit
 
+guard CommandLine.arguments.count == 2 else {
+    FileHandle.standardError.write(Data("usage: swift scripts/make-icon.swift <output.iconset>\n".utf8))
+    exit(2)
+}
 let outputDirectory = URL(fileURLWithPath: CommandLine.arguments[1])
-try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
 
 /// The menu bar glyph in white, so the Dock icon and the menu bar item read as one thing.
 func glyph(pointSize: CGFloat) -> NSImage {

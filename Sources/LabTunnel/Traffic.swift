@@ -7,21 +7,42 @@ struct Traffic: Equatable {
     var upRate = 0.0, downRate = 0.0
 }
 
+struct TrafficSample: Equatable, Sendable {
+    var up: Int
+    var down: Int
+    /// Monotonic timestamp of the last frame seen for this PID before a suppressed idle gap.
+    var previousTime: TimeInterval? = nil
+}
+
 struct TrafficCounter {
     private var carried = (up: 0, down: 0)
     private var session = (up: 0, down: 0)
     private var lastTime: TimeInterval?
     private(set) var current = Traffic()
 
-    mutating func sample(up: Int, down: Int, at seconds: TimeInterval) {
+    mutating func sample(up: Int, down: Int, at seconds: TimeInterval, previousTime: TimeInterval? = nil) {
+        let safeUp = max(0, up)
+        let safeDown = max(0, down)
         var rates = (up: 0.0, down: 0.0)
-        if let prev = lastTime, seconds > prev {
-            let dt = seconds - prev
-            rates = (max(0, Double(up - session.up) / dt), max(0, Double(down - session.down) / dt))
+        if let last = lastTime, seconds.isFinite, last.isFinite {
+            let prev = if let previousTime, previousTime.isFinite { max(last, previousTime) } else { last }
+            if seconds > prev {
+                let dt = seconds - prev
+                if dt.isFinite, dt > 0 {
+                    let upRate = safeUp > session.up ? Double(safeUp - session.up) / dt : 0.0
+                    let downRate = safeDown > session.down ? Double(safeDown - session.down) / dt : 0.0
+                    rates = (upRate.isFinite ? max(0, upRate) : 0, downRate.isFinite ? max(0, downRate) : 0)
+                }
+            }
         }
-        session = (up, down)
-        lastTime = seconds
-        current = Traffic(up: carried.up + up, down: carried.down + down, upRate: rates.up, downRate: rates.down)
+        session = (safeUp, safeDown)
+        lastTime = seconds.isFinite ? seconds : nil
+        current = Traffic(
+            up: Self.saturatingAdd(carried.up, safeUp),
+            down: Self.saturatingAdd(carried.down, safeDown),
+            upRate: rates.up,
+            downRate: rates.down
+        )
     }
 
     /// Clears rates when `nettop` exits without folding the live `ssh` session into `carried`.
@@ -33,9 +54,18 @@ struct TrafficCounter {
 
     /// Folds the ended `ssh` process's counters into `carried` and zeros rates.
     mutating func endSession() {
-        carried = (carried.up + session.up, carried.down + session.down)
+        carried = (
+            Self.saturatingAdd(carried.up, session.up),
+            Self.saturatingAdd(carried.down, session.down)
+        )
         session = (0, 0)
         pauseRates()
+    }
+
+    private static func saturatingAdd(_ lhs: Int, _ rhs: Int) -> Int {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        if overflow { return rhs >= 0 ? Int.max : 0 }
+        return max(0, sum)
     }
 }
 
@@ -44,10 +74,73 @@ enum TrafficFormat {
 
     static func summary(_ traffic: Traffic) -> String {
         var text = "↑ \(bytes(traffic.up))  ↓ \(bytes(traffic.down))"
-        if traffic.upRate >= 1 || traffic.downRate >= 1 {
-            text += " · ↑ \(bytes(Int(traffic.upRate)))/s  ↓ \(bytes(Int(traffic.downRate)))/s"
+        let upRate = ByteFormat.clampedRate(traffic.upRate)
+        let downRate = ByteFormat.clampedRate(traffic.downRate)
+        if upRate >= 1 || downRate >= 1 {
+            text += " · ↑ \(bytes(upRate))/s  ↓ \(bytes(downRate))/s"
         }
         return text
+    }
+}
+
+/// Filters `nettop` output by tracked PIDs and suppresses repeated idle zero-delta samples.
+struct TrafficStreamFilter {
+    private static let headerBytes = Array(",bytes_in,bytes_out,".utf8)
+    private var trackedPIDs: Set<Int32> = []
+    private var lastEmitted: [Int32: (up: Int, down: Int, zeroDeltaSent: Bool, lastSeenAt: TimeInterval?)] = [:]
+    private var pendingBytes: [UInt8] = []
+
+    mutating func track(pid: Int32) {
+        guard pid > 0 else { return }
+        trackedPIDs.insert(pid)
+        lastEmitted.removeValue(forKey: pid)
+    }
+
+    mutating func untrack(pid: Int32) {
+        trackedPIDs.remove(pid)
+        lastEmitted.removeValue(forKey: pid)
+    }
+
+    mutating func ingest(_ data: Data, at seconds: TimeInterval = 0) -> [[Int32: TrafficSample]] {
+        let seenAt: TimeInterval? = seconds.isFinite ? seconds : nil
+        pendingBytes.append(contentsOf: data)
+        if pendingBytes.count > (1 << 20) {
+            pendingBytes.removeAll(keepingCapacity: true)
+            return []
+        }
+        var frames: [[Int32: TrafficSample]] = []
+        var batch: [Int32: TrafficSample] = [:]
+        var start = 0
+        for i in 0..<pendingBytes.count where pendingBytes[i] == 0x0A {
+            let end = (i > start && pendingBytes[i - 1] == 0x0D) ? i - 1 : i
+            let slice = pendingBytes[start..<end]
+            if slice.elementsEqual(Self.headerBytes) {
+                if !batch.isEmpty {
+                    frames.append(batch)
+                    batch.removeAll(keepingCapacity: true)
+                }
+            } else if !trackedPIDs.isEmpty {
+                let line = String(decoding: slice, as: UTF8.self)
+                if let parsed = TrafficMonitor.parse(line), trackedPIDs.contains(parsed.pid) {
+                    if let prev = lastEmitted[parsed.pid], prev.up == parsed.up, prev.down == parsed.down {
+                        // Emit one zero-delta sample so rates decay to 0, then stay quiet while idle
+                        // while advancing lastSeenAt so resumed bursts compute rates over the real interval.
+                        if !prev.zeroDeltaSent {
+                            batch[parsed.pid] = TrafficSample(up: parsed.up, down: parsed.down)
+                        }
+                        lastEmitted[parsed.pid] = (parsed.up, parsed.down, true, seenAt ?? prev.lastSeenAt)
+                    } else {
+                        let baseline = lastEmitted[parsed.pid]?.zeroDeltaSent == true ? lastEmitted[parsed.pid]?.lastSeenAt : nil
+                        batch[parsed.pid] = TrafficSample(up: parsed.up, down: parsed.down, previousTime: baseline)
+                        lastEmitted[parsed.pid] = (parsed.up, parsed.down, false, seenAt)
+                    }
+                }
+            }
+            start = i + 1
+        }
+        if start > 0 { pendingBytes.removeFirst(start) }
+        if !batch.isEmpty { frames.append(batch) }
+        return frames
     }
 }
 
@@ -56,19 +149,25 @@ final class TrafficMonitor: @unchecked Sendable {
     private let process = Process()
     private let reader: FileHandle
     private let lock = NSLock()
-    private var trackedPIDs: Set<Int32> = []
-    private var pendingBytes: [UInt8] = []
+    private var filter = TrafficStreamFilter()
     private var stopped = false
     private var notifiedExit = false
 
-    init?(onSamples: @escaping @Sendable ([Int32: (up: Int, down: Int)]) -> Void,
+    init?(sampleIntervalSeconds: Int = 1,
+          processName: String? = nil,
+          onSamples: @escaping @Sendable ([Int32: TrafficSample], TimeInterval) -> Void,
           onUnexpectedExit: (@Sendable () -> Void)? = nil) {
         var master: Int32 = -1, slave: Int32 = -1
         guard openpty(&master, &slave, nil, nil, nil) == 0 else { return nil }
         reader = FileHandle(fileDescriptor: master, closeOnDealloc: true)
 
+        let interval = max(1, sampleIntervalSeconds)
+        var arguments = ["-n", "-m", "tcp", "-t", "loopback"]
+        if let processName, !processName.isEmpty { arguments += ["-p", processName] }
+        arguments += ["-P", "-L", "0", "-s", String(interval), "-J", "bytes_in,bytes_out"]
+
         process.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
-        process.arguments = ["-n", "-m", "tcp", "-t", "loopback", "-P", "-L", "0", "-s", "1", "-J", "bytes_in,bytes_out"]
+        process.arguments = arguments
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
         process.standardError = FileHandle.nullDevice
@@ -99,9 +198,11 @@ final class TrafficMonitor: @unchecked Sendable {
         }
     }
 
+    deinit { stop() }
+
     var processIdentifier: Int32 { process.processIdentifier }
-    func track(pid: Int32) { if pid > 0 { lock.withLock { _ = trackedPIDs.insert(pid) } } }
-    func untrack(pid: Int32) { lock.withLock { _ = trackedPIDs.remove(pid) } }
+    func track(pid: Int32) { lock.withLock { filter.track(pid: pid) } }
+    func untrack(pid: Int32) { lock.withLock { filter.untrack(pid: pid) } }
 
     func stop() {
         let shouldStop = lock.withLock { () -> Bool in
@@ -114,35 +215,13 @@ final class TrafficMonitor: @unchecked Sendable {
         if process.isRunning { process.terminate() }
     }
 
-    private func processChunk(_ data: Data, onSamples: @Sendable ([Int32: (up: Int, down: Int)]) -> Void) {
-        let frames: [[Int32: (up: Int, down: Int)]] = lock.withLock {
+    private func processChunk(_ data: Data, onSamples: @Sendable ([Int32: TrafficSample], TimeInterval) -> Void) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let frames: [[Int32: TrafficSample]] = lock.withLock {
             guard !stopped else { return [] }
-            pendingBytes.append(contentsOf: data)
-            if pendingBytes.count > (1 << 20) {
-                pendingBytes.removeAll(keepingCapacity: true)
-                return []
-            }
-            var frames: [[Int32: (up: Int, down: Int)]] = []
-            var batch: [Int32: (up: Int, down: Int)] = [:]
-            var start = 0
-            for i in 0..<pendingBytes.count where pendingBytes[i] == 0x0A {
-                let end = (i > start && pendingBytes[i - 1] == 0x0D) ? i - 1 : i
-                let line = String(decoding: pendingBytes[start..<end], as: UTF8.self)
-                if line == ",bytes_in,bytes_out," {
-                    if !batch.isEmpty {
-                        frames.append(batch)
-                        batch.removeAll(keepingCapacity: true)
-                    }
-                } else if !trackedPIDs.isEmpty, let parsed = Self.parse(line), trackedPIDs.contains(parsed.pid) {
-                    batch[parsed.pid] = (parsed.up, parsed.down)
-                }
-                start = i + 1
-            }
-            if start > 0 { pendingBytes.removeFirst(start) }
-            if !batch.isEmpty { frames.append(batch) }
-            return frames
+            return filter.ingest(data, at: now)
         }
-        frames.forEach(onSamples)
+        for batch in frames { onSamples(batch, now) }
     }
 
     static func parse(_ line: String) -> (pid: Int32, up: Int, down: Int)? {

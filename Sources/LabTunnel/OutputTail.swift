@@ -4,6 +4,7 @@ import Foundation
 final class OutputTail: @unchecked Sendable {
     let pipe = Pipe()
     private let limit: Int
+    private let trimThreshold: Int
     private let onLine: (@Sendable (String) -> Void)?
     private let lock = NSLock()
     private var buffer = Data()
@@ -12,7 +13,9 @@ final class OutputTail: @unchecked Sendable {
     private let closed = DispatchSemaphore(value: 0)
 
     init(limit: Int = 8192, onLine: (@Sendable (String) -> Void)? = nil) {
-        self.limit = max(0, limit)
+        let clampedLimit = max(0, limit)
+        self.limit = clampedLimit
+        self.trimThreshold = clampedLimit > Int.max / 2 ? Int.max : clampedLimit * 2
         self.onLine = onLine
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
@@ -28,10 +31,14 @@ final class OutputTail: @unchecked Sendable {
         }
     }
 
-    private func append(_ chunk: Data) {
+    deinit { close() }
+
+    func append(_ chunk: Data) {
         let linesToEmit: [String] = lock.withLock {
-            buffer.append(chunk)
-            if buffer.count > limit * 2 { buffer = Data(buffer.suffix(limit)) }
+            if limit > 0 {
+                buffer.append(chunk)
+                if buffer.count > trimThreshold { buffer = Data(buffer.suffix(limit)) }
+            }
             guard onLine != nil else { return [] }
 
             lineBuffer.append(chunk)
@@ -61,7 +68,8 @@ final class OutputTail: @unchecked Sendable {
     }
 
     func text(waitingUpTo timeout: DispatchTimeInterval = .seconds(2)) -> String {
-        if closed.wait(timeout: .now() + timeout) == .timedOut { close() }
+        let alreadyClosed = lock.withLock { isClosed }
+        if !alreadyClosed, closed.wait(timeout: .now() + timeout) == .timedOut { close() }
         let slice = lock.withLock { Data(buffer.suffix(limit)) }
         return String(decoding: slice, as: UTF8.self)
     }

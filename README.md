@@ -80,7 +80,8 @@ labtunnel status [TUNNEL...] [--group G] [--json]
 labtunnel add --name Grafana --host homelab --remote-port 3000 --connect --json
 labtunnel update Grafana --local-port 4000
 labtunnel open Grafana [--no-connect] [--timeout 20]
-labtunnel connect|disconnect|recheck Grafana | --group G | --all
+labtunnel connect Grafana | --group G | --all [--no-wait] [--timeout 20]
+labtunnel disconnect|recheck Grafana | --group G | --all
 labtunnel remove Grafana
 labtunnel hosts | doctor | version [--json]
 ```
@@ -101,7 +102,7 @@ With `--json`, every command outputs one JSON object with `ok`, `tunnels[]`, and
 - **One `ssh -N` per tunnel**: disables `ControlMaster` (`ControlPath=none`) so LabTunnel owns each child lifetime, binds `127.0.0.1:<local>:<remote-host>:<remote>`, and checks remote reachability on connect.
 - **Auto-reconnect**: retries dropped connections with 1s, 2s, 4s, 8s, 16s, 30s backoff and restarts immediately on wake or `NWPathMonitor` network recovery.
 - **Crash cleanup & single instance**: one shared `/bin/sh` lifeline watchdog stops active tunnels if the app crashes; `ssh-pids.json` reaps leftovers on next launch; `instance.lock` (`flock`) enforces one instance per data directory.
-- **Traffic accounting**: one lazy `/usr/bin/nettop` PTY monitors loopback bytes only while at least one tunnel is connected.
+- **Traffic accounting**: one lazy `/usr/bin/nettop` PTY filtered to `ssh` monitors loopback bytes only while at least one tunnel is connected (1s while the popover is open, 5s while closed).
 
 State lives in `~/Library/Application Support/LabTunnel/` (`0700`): `tunnels.json`, `ssh-pids.json`, `instance.lock`, and `control.sock` (`0600`).
 
@@ -129,7 +130,7 @@ swift test                    # unit and integration tests (offline)
 | `Sources/LabTunnel/` | Menu bar app, tunnel lifecycle, `ssh`/`nettop`/watchdog management, socket server. |
 | `Sources/LabTunnelCLI/` | `labtunnel` CLI parser, runner, and formatters. |
 | `Sources/LabTunnelControl/` | Shared wire protocol, `UnixSocket`, `InstanceLock`, `ControlClient`, and `AgentSetup`. |
-| `Tests/LabTunnelTests/` | Offline XCTest suites (`ModelAndEngineTests`, `ManagerAndControlTests`, `CLITests`). |
+| `Tests/LabTunnelTests/` | Offline XCTest suites (`ModelAndEngineTests`, `ManagerAndControlTests`, `CLITests`, `FuzzTests`). |
 | `skills/labtunnel/` | Agent skill bundled into the app. |
 | `scripts/`, `Resources/` | Build, install, sign, notarize, release, icon/banner scripts, and plist/icns. |
 

@@ -24,7 +24,10 @@ final class ControlServer {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let resolvedDir = directory.resolvingSymlinksInPath().path
         if resolvedDir != "/tmp" && resolvedDir != "/private/tmp" {
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            let currentMode = try? FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int
+            if currentMode != 0o700 {
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            }
         }
         let fd = try UnixSocket.listen(path: socketURL.path)
 
@@ -33,6 +36,7 @@ final class ControlServer {
         source.setEventHandler { [weak self] in
             let client = accept(fd, nil, nil)
             guard client >= 0 else { return }
+            _ = fcntl(client, F_SETFD, FD_CLOEXEC)
             UnixSocket.configure(client, timeoutSeconds: 3)
             queue.async { [weak self] in
                 guard let self else { close(client); return }

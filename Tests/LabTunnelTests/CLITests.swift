@@ -108,6 +108,22 @@ final class CLITests: XCTestCase {
 
         let report = DoctorReport(ok: false, checks: [DoctorCheck(name: "app", level: .ok, detail: "Running.")])
         XCTAssertEqual(Rendering.doctor(report), "[ok] app: Running.")
+
+        // CLI.usage separates connect (which accepts --no-wait/--timeout) from disconnect|recheck.
+        XCTAssertTrue(CLI.usage.contains("labtunnel connect TUNNEL... | --group G | --all [--no-wait] [--timeout SECONDS] [--json]"))
+        XCTAssertTrue(CLI.usage.contains("labtunnel disconnect|recheck TUNNEL... | --group G | --all [--json]"))
+
+        // Rendering.table preserves multi-UTF16-unit emoji names and Rendering.detail clamps non-finite/huge rates.
+        let extreme = TunnelStatus(
+            id: "2", name: "🚀🔥🎉", host: "box", remotePort: 80, localPort: 8080, scheme: "http",
+            group: "", connectOnLaunch: false, useFreePortIfBusy: false, state: "connected",
+            activeLocalPort: 8080, url: "http://127.0.0.1:8080", remote: "listening",
+            traffic: TrafficStatus(up: -5, down: 2048, upRate: .nan, downRate: .infinity), uptimeSeconds: -10
+        )
+        XCTAssertTrue(Rendering.table([extreme]).contains("🚀🔥🎉"))
+        let extremeDetail = Rendering.detail(extreme)
+        XCTAssertTrue(extremeDetail.contains("up 0 B, down 2 KB"))
+        XCTAssertTrue(extremeDetail.contains("uptime:    0s"))
     }
 
     // MARK: CLI behavior & JSON failure contract
@@ -126,6 +142,17 @@ final class CLITests: XCTestCase {
         let (wRes, wTimedOut) = try CLI.waitForConnections(ControlResponse(ok: true, tunnels: [status(state: "connecting", url: nil)]),
                                                            options: Options(timeout: 5), client: ControlClient(socketURL: server1.socketURL))
         XCTAssertFalse(wTimedOut); XCTAssertEqual(wRes.tunnels.first?.state, "connected"); XCTAssertEqual(cmds.withValue { $0 }, ["wait"])
+
+        // waitForConnections must clamp extreme/non-finite timeouts instead of trapping Int(ceil(...)).
+        for rawTimeout in [Double.nan, .infinity, -.infinity, 1e300, -5.0] {
+            let (clampedRes, clampedTimedOut) = try CLI.waitForConnections(
+                ControlResponse(ok: true, tunnels: [status(state: "connecting", url: nil)]),
+                options: Options(timeout: rawTimeout),
+                client: ControlClient(socketURL: server1.socketURL)
+            )
+            XCTAssertFalse(clampedTimedOut)
+            XCTAssertEqual(clampedRes.tunnels.first?.state, "connected")
+        }
 
         let legacyServer = try MockControlServer { req in
             req.command == "wait" ? .failure("usage", "Unknown command 'wait'.")
@@ -204,6 +231,25 @@ final class CLITests: XCTestCase {
         let env = ["PATH": "\(home.appendingPathComponent(".local/bin").path):/usr/bin"]
         let healthy = CLI.collectDoctorReport(client: client, appBundle: bundle, home: home, environment: env, sshPath: fakeSSH.path, sshAgentProbe: { .loaded(2) })
         XCTAssertTrue(healthy.ok && healthy.checks.allSatisfy { $0.level == .ok })
+
+        // Non-0600 socket mode emits a warning without force-unwrap issues.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: failServer.socketURL.path)
+        let looseSocket = CLI.collectDoctorReport(client: client, appBundle: bundle, home: home, environment: env, sshPath: fakeSSH.path, sshAgentProbe: { .loaded(1) })
+        XCTAssertEqual(looseSocket.checks.first(where: { $0.name == "app" })?.level, .warn)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: failServer.socketURL.path)
+
+        // Duplicate tunnel IDs in wait response must not trap waitForRecheck.
+        let dupServer = try MockControlServer { req in
+            switch req.command {
+            case "ping": return .success()
+            case "recheck": return ControlResponse(ok: true, tunnels: [self.status(state: "connected", remote: "unknown")])
+            case "wait": return ControlResponse(ok: true, tunnels: [self.status(remote: "listening"), self.status(remote: "notListening")])
+            default: return .failure("usage", "unexpected")
+            }
+        }
+        defer { dupServer.stop() }
+        XCTAssertEqual(CLI.run(arguments: ["recheck", "web", "--json"], client: ControlClient(socketURL: dupServer.socketURL),
+                               output: { _ in }, errorOutput: { _ in }), ExitCode.ok)
         XCTAssertEqual(CLI.runVersion(json: false, client: client, appBundle: bundle, output: { _ in }), ExitCode.ok)
         XCTAssertEqual(CLI.runDoctor(json: true, client: client, appBundle: bundle, home: home, environment: env,
                                      sshPath: root.appendingPathComponent("missing").path, sshAgentProbe: { .noAgent }, output: { _ in }), ExitCode.failure)
@@ -212,7 +258,7 @@ final class CLITests: XCTestCase {
     @MainActor
     func testCosmeticUpdateSucceedsAndReconnectFailureReturnsExit5() async throws {
         let socket = shortSocketURL("lt-cli")
-        let manager = TunnelManager(storeURL: temporaryStoreURL(), sshExecutable: try makeFakeSSH(), monitorNetwork: false)
+        let manager = TunnelManager(storeURL: temporaryStoreURL(owner: self), sshExecutable: try makeFakeSSH(owner: self), monitorNetwork: false)
         let server = ControlServer(manager: manager, socketURL: socket)
         try server.start()
         defer { server.stop(); manager.disconnectAll() }

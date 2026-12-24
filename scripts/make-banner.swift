@@ -2,6 +2,10 @@
 // Usage: swift scripts/make-banner.swift docs/banner.png
 import AppKit
 
+guard CommandLine.arguments.count == 2 else {
+    FileHandle.standardError.write(Data("usage: swift scripts/make-banner.swift <output.png>\n".utf8))
+    exit(2)
+}
 let output = URL(fileURLWithPath: CommandLine.arguments[1])
 let width = 1600, height = 500
 let size = NSSize(width: width, height: height)

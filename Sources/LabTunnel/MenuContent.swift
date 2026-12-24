@@ -28,12 +28,11 @@ private struct EditorDraft {
 
 struct MenuContent: View {
     let manager: TunnelManager
-    let popoverModel: PopoverModel
     var onEditingChange: (Bool) -> Void = { _ in }
 
     @State private var editing: Tunnel?
-    @State private var launchAtLogin = LoginItem.isEnabled
-    @State private var setupStatus = AgentSetup.status(appBundle: Bundle.main.bundleURL)
+    @State private var launchAtLogin = false
+    @State private var setupStatus: AgentSetup.Status?
     @State private var searchQuery = ""
     @State private var showSearchBar = false
     @FocusState private var isSearchFocused: Bool
@@ -67,7 +66,6 @@ struct MenuContent: View {
         }
         .frame(width: 350)
         .onAppear(perform: refreshSystemStatus)
-        .onChange(of: popoverModel.openCount) { _, _ in refreshSystemStatus() }
         .onChange(of: editing != nil || isSearching) { _, active in onEditingChange(active) }
     }
 
@@ -213,8 +211,8 @@ struct MenuContent: View {
                     setUpAgentTools()
                     refreshSystemStatus()
                 } label: {
-                    if setupStatus.isComplete { Label("CLI & Agent Skill", systemImage: "checkmark") }
-                    else if setupStatus.cliInstalled || setupStatus.skillInstalled { Text("Update CLI & Agent Skill…") }
+                    if setupStatus?.isComplete == true { Label("CLI & Agent Skill", systemImage: "checkmark") }
+                    else if setupStatus?.cliInstalled == true || setupStatus?.skillInstalled == true { Text("Update CLI & Agent Skill…") }
                     else { Text("Set Up CLI & Agent Skill…") }
                 }
                 Button("Open Config Folder") { NSWorkspace.shared.open(ControlPaths.defaultDirectoryURL) }
@@ -330,6 +328,7 @@ private struct TunnelRow: View {
             default: EmptyView()
             }
         }.padding(.horizontal, 12).padding(.vertical, 6)
+        .onDisappear { copiedTask?.cancel() }
     }
 
     private func dotColor(_ state: TunnelState, _ remote: RemoteStatus) -> Color {
@@ -359,7 +358,7 @@ private struct TunnelEditor: View {
     let onSave: (Tunnel) -> Void
     let onCancel: () -> Void
     @State private var draft: EditorDraft
-    @State private var sshHosts: [String] = []
+    @State private var allHosts: [String]
     @State private var error: String?
 
     init(tunnel: Tunnel, isNew: Bool, knownHosts: [String], knownGroups: [String],
@@ -370,10 +369,11 @@ private struct TunnelEditor: View {
         self.onSave = onSave
         self.onCancel = onCancel
         _draft = State(initialValue: EditorDraft(tunnel: tunnel, isNew: isNew))
+        _allHosts = State(initialValue: Self.mergeHosts(knownHosts, []))
     }
 
-    private var allHosts: [String] {
-        Array(Set(knownHosts + sshHosts)).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    private static func mergeHosts(_ first: [String], _ second: [String]) -> [String] {
+        Array(Set(first + second)).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
     private var suggestions: [String] {
@@ -430,7 +430,10 @@ private struct TunnelEditor: View {
             }
         }
         .textFieldStyle(.roundedBorder).toggleStyle(.checkbox).padding(12)
-        .task { sshHosts = await Task.detached { SSHConfig.loadHosts() }.value }
+        .task {
+            let loaded = await Task.detached { SSHConfig.loadHosts() }.value
+            allHosts = Self.mergeHosts(knownHosts, loaded)
+        }
     }
 
     @ViewBuilder
@@ -460,6 +463,7 @@ private struct TunnelEditor: View {
             error = problem
             return
         }
+        guard let remote, let local else { return }
         let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if isNameTaken(trimmedName) {
             error = "A tunnel named '\(trimmedName)' already exists."
@@ -471,8 +475,8 @@ private struct TunnelEditor: View {
         updated.group = draft.group.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.host = draft.host.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.remoteHost = effectiveRemoteHost
-        updated.remotePort = remote!
-        updated.localPort = local!
+        updated.remotePort = remote
+        updated.localPort = local
         updated.scheme = draft.scheme
         updated.useFreePortIfBusy = draft.useFreePortIfBusy
         updated.connectOnLaunch = draft.connectOnLaunch

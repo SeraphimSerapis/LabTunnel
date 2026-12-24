@@ -31,10 +31,14 @@ public enum AgentSetup {
             cliInstalled && resolvedCLI.path == helperURL(in: $0).resolvingSymlinksInPath().path
         } ?? cliInstalled
 
-        var isDir: ObjCBool = false
-        let skillInstalled = fm.fileExists(atPath: skillFile.path, isDirectory: &isDir) && !isDir.boolValue
-        let skillUpToDate = appBundle.map {
-            skillInstalled && (try? Data(contentsOf: skillFile)) == (try? Data(contentsOf: skillSourceURL(in: $0)))
+        let resolvedSkill = skillFile.resolvingSymlinksInPath()
+        let skillType = try? fm.attributesOfItem(atPath: resolvedSkill.path)[.type] as? FileAttributeType
+        let skillInstalled = skillType == .typeRegular
+        let skillUpToDate = appBundle.map { bundle in
+            guard skillInstalled,
+                  let installedData = try? Data(contentsOf: skillFile),
+                  let sourceData = try? Data(contentsOf: skillSourceURL(in: bundle)) else { return false }
+            return installedData == sourceData
         } ?? skillInstalled
 
         return Status(

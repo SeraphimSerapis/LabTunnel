@@ -89,7 +89,10 @@ struct Tunnel: Identifiable, Codable, Hashable {
             let ipPart: Substring
             if let pct = unbracketed.firstIndex(of: "%") {
                 let zone = unbracketed[unbracketed.index(after: pct)...]
-                guard !zone.isEmpty, !zone.contains(":") else { return "Remote host is not valid." }
+                guard !zone.isEmpty,
+                      !zone.contains(where: { $0 == ":" || $0 == "[" || $0 == "]" || $0 == "%" }) else {
+                    return "Remote host is not valid."
+                }
                 ipPart = unbracketed[..<pct]
             } else {
                 ipPart = unbracketed

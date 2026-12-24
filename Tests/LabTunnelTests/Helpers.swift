@@ -3,15 +3,18 @@ import Foundation
 import LabTunnelControl
 import XCTest
 
-func makeFakeSSH(script: String = "#!/bin/sh\nexec sleep 30\n") throws -> URL {
+func makeFakeSSH(script: String = "#!/bin/sh\nexec sleep 30\n", owner: XCTestCase? = nil) throws -> URL {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("fake-ssh-\(UUID().uuidString)")
     try script.write(to: url, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    owner?.addTeardownBlock { try? FileManager.default.removeItem(at: url) }
     return url
 }
 
-func temporaryStoreURL() -> URL {
-    FileManager.default.temporaryDirectory.appendingPathComponent("lt-\(UUID())/tunnels.json")
+func temporaryStoreURL(owner: XCTestCase? = nil) -> URL {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lt-\(UUID())")
+    owner?.addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+    return dir.appendingPathComponent("tunnels.json")
 }
 
 /// Unix socket paths are capped at 104 bytes, which `$TMPDIR` can exceed.

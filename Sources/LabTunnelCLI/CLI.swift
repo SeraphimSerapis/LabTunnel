@@ -23,7 +23,8 @@ enum CLI {
                     [--remote-host ADDR] [--scheme S] [--group G] [--[no-]connect-on-launch]
                     [--[no-]free-port] [--no-wait] [--timeout SECONDS] [--json]
       labtunnel remove TUNNEL... [--json]
-      labtunnel connect|disconnect|recheck TUNNEL... | --group G | --all [--no-wait] [--timeout SECONDS] [--json]
+      labtunnel connect TUNNEL... | --group G | --all [--no-wait] [--timeout SECONDS] [--json]
+      labtunnel disconnect|recheck TUNNEL... | --group G | --all [--json]
       labtunnel open TUNNEL [--no-connect] [--timeout SECONDS] [--json]
       labtunnel hosts|doctor|version [--json]
       labtunnel setup                  Install the CLI link and the agent skill for this user
@@ -229,12 +230,14 @@ enum CLI {
     static func waitForConnections(_ initial: ControlResponse, options: Options, client: ControlClient) throws -> (ControlResponse, Bool) {
         let ids = initial.tunnels.map(\.id)
         guard !ids.isEmpty else { return (initial, false) }
-        let waited = try client.send(ControlRequest(command: "wait", targets: ids, timeout: options.timeout),
-                                     timeoutSeconds: max(10, Int(ceil(options.timeout)) + 10))
+        let raw = options.timeout
+        let timeout = raw.isFinite ? min(max(0.0, raw), 86_400.0) : 20.0
+        let waited = try client.send(ControlRequest(command: "wait", targets: ids, timeout: timeout),
+                                     timeoutSeconds: max(10, Int(ceil(timeout)) + 10))
         if waited.ok { return (waited, waited.code == "timeout") }
         if waited.code != "usage" { return (waited, false) }
 
-        let deadline = ProcessInfo.processInfo.systemUptime + options.timeout
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         var settledAt: TimeInterval?
         while true {
             let latest = try client.send(ControlRequest(command: "status", targets: ids))
@@ -242,8 +245,9 @@ enum CLI {
             let now = ProcessInfo.processInfo.systemUptime
             let settled = latest.tunnels.allSatisfy { ["connected", "failed", "idle"].contains($0.state) }
             if settled {
-                settledAt = settledAt ?? now
-                if latest.tunnels.allSatisfy({ $0.state != "connected" || $0.remote != "unknown" }) || (now - settledAt!) > 4 {
+                let settledSince = settledAt ?? now
+                settledAt = settledSince
+                if latest.tunnels.allSatisfy({ $0.state != "connected" || $0.remote != "unknown" }) || (now - settledSince) > 4 {
                     return (latest, false)
                 }
             } else { settledAt = nil }
@@ -257,7 +261,7 @@ enum CLI {
         guard !ids.isEmpty,
               let waited = try? client.send(ControlRequest(command: "wait", targets: ids, timeout: 2.0), timeoutSeconds: 10),
               waited.ok else { return initial }
-        let byID = Dictionary(uniqueKeysWithValues: waited.tunnels.map { ($0.id, $0) })
+        let byID = Dictionary(waited.tunnels.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         var merged = initial
         merged.tunnels = initial.tunnels.map { byID[$0.id] ?? $0 }
         return merged
@@ -332,10 +336,12 @@ enum CLI {
 
         do {
             listResponse = try client.send(ControlRequest(command: "list"), timeoutSeconds: 2)
-            let mode = (try? fm.attributesOfItem(atPath: sock)[.posixPermissions] as? Int)
-            checks.append(mode != nil && mode != 0o600
-                ? DoctorCheck(name: "app", level: .warn, detail: "Running; control socket \(sock) has mode \(String(mode!, radix: 8)), expected 600.")
-                : DoctorCheck(name: "app", level: .ok, detail: "Running; control socket \(sock) (0600)."))
+            if let mode = try? fm.attributesOfItem(atPath: sock)[.posixPermissions] as? Int, mode != 0o600 {
+                checks.append(DoctorCheck(name: "app", level: .warn,
+                                          detail: "Running; control socket \(sock) has mode \(String(mode, radix: 8)), expected 600."))
+            } else {
+                checks.append(DoctorCheck(name: "app", level: .ok, detail: "Running; control socket \(sock) (0600)."))
+            }
         } catch ControlClient.Failure.unreachable {
             checks.append(DoctorCheck(name: "app", level: .warn,
                                       detail: "Not running (\(fm.fileExists(atPath: sock) ? "stale socket" : "no socket") at \(sock))."))
@@ -356,8 +362,9 @@ enum CLI {
         }
 
         let binDir = setup.cliLink.deletingLastPathComponent()
-        checks.append(DoctorCheck(name: "path", level: isInPATH(binDir, environment: environment) ? .ok : .warn,
-                                  detail: "\(binDir.standardizedFileURL.path) is \(isInPATH(binDir, environment: environment) ? "in" : "not in") PATH."))
+        let inPATH = isInPATH(binDir, environment: environment)
+        checks.append(DoctorCheck(name: "path", level: inPATH ? .ok : .warn,
+                                  detail: "\(binDir.standardizedFileURL.path) is \(inPATH ? "in" : "not in") PATH."))
 
         if !fm.isExecutableFile(atPath: sshPath) {
             checks.append(DoctorCheck(name: "ssh", level: .fail, detail: "\(sshPath) is missing or not executable."))

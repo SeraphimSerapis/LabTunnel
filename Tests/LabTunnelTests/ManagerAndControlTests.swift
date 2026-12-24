@@ -6,9 +6,10 @@ import XCTest
 
 @MainActor
 final class ManagerAndControlTests: XCTestCase {
-    private func makeLiveManager(storeURL: URL = temporaryStoreURL(), sshScript: String? = nil) throws -> TunnelManager {
-        let ssh = try sshScript.map { try makeFakeSSH(script: $0) } ?? makeFakeSSH()
-        let manager = TunnelManager(storeURL: storeURL, sshExecutable: ssh, monitorNetwork: false)
+    private func makeLiveManager(storeURL: URL? = nil, sshScript: String? = nil, monitorNetwork: Bool = false) throws -> TunnelManager {
+        let resolvedStore = storeURL ?? temporaryStoreURL(owner: self)
+        let ssh = try sshScript.map { try makeFakeSSH(script: $0, owner: self) } ?? makeFakeSSH(owner: self)
+        let manager = TunnelManager(storeURL: resolvedStore, sshExecutable: ssh, monitorNetwork: monitorNetwork)
         addTeardownBlock { @MainActor in manager.disconnectAll() }
         return manager
     }
@@ -16,7 +17,7 @@ final class ManagerAndControlTests: XCTestCase {
     // MARK: TunnelManager
 
     func testManagerSectionsPersistenceAndEdits() throws {
-        let store = temporaryStoreURL()
+        let store = temporaryStoreURL(owner: self)
         let m = try makeLiveManager(storeURL: store)
         let t1 = Tunnel(name: "one", host: "a", remotePort: 1, localPort: freeLocalPort(), group: "media")
         let t2 = Tunnel(name: "two", host: "a", remotePort: 2, localPort: freeLocalPort(), group: "Dev")
@@ -48,8 +49,50 @@ final class ManagerAndControlTests: XCTestCase {
         XCTAssertEqual(reloaded.tunnels.count, 4)
     }
 
+    func testNoOpSaveSkipsDiskWrite() throws {
+        let store = temporaryStoreURL(owner: self)
+        let m = try makeLiveManager(storeURL: store)
+        var t = Tunnel(name: "one", host: "box", remotePort: 80, localPort: freeLocalPort())
+        m.save(t)
+
+        let before = try FileManager.default.attributesOfItem(atPath: store.path)
+        m.save(t)
+        let afterNoOp = try FileManager.default.attributesOfItem(atPath: store.path)
+        XCTAssertEqual(afterNoOp[.systemFileNumber] as? NSNumber, before[.systemFileNumber] as? NSNumber)
+
+        t.name = "renamed"
+        m.save(t)
+        let afterEdit = try FileManager.default.attributesOfItem(atPath: store.path)
+        XCTAssertNotEqual(afterEdit[.systemFileNumber] as? NSNumber, before[.systemFileNumber] as? NSNumber)
+    }
+
+    func testLazyNetworkMonitorAndWaitForStateChangePreCancellation() async throws {
+        let m = try makeLiveManager(monitorNetwork: true)
+        let t = Tunnel(name: "net", host: "box", remotePort: 80, localPort: freeLocalPort())
+        m.save(t)
+        XCTAssertFalse(m.isNetworkMonitorActive)
+
+        m.connect(t)
+        XCTAssertTrue(m.isNetworkMonitorActive)
+        m.disconnect(t)
+        XCTAssertFalse(m.isNetworkMonitorActive)
+
+        m.connect(t)
+        XCTAssertTrue(m.isNetworkMonitorActive)
+        m.disconnectAll()
+        XCTAssertFalse(m.isNetworkMonitorActive)
+
+        let elapsed = await Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            let clock = ContinuousClock(), start = clock.now
+            await m.waitForStateChange(until: start + .seconds(10), clock: clock)
+            return clock.now - start
+        }.value
+        XCTAssertLessThan(elapsed, .seconds(1))
+    }
+
     func testWaitForSettlementAndDisconnectAll() async throws {
-        let store = temporaryStoreURL()
+        let store = temporaryStoreURL(owner: self)
         let pidURL = store.deletingLastPathComponent().appendingPathComponent("ssh-pids.json")
         let m = try makeLiveManager(storeURL: store)
         let t = Tunnel(name: "web", host: "box", remotePort: 80, localPort: freeLocalPort())
@@ -61,6 +104,8 @@ final class ManagerAndControlTests: XCTestCase {
         m.connect(t)
         let shortWait = await m.waitForSettlement(ids: [t.id], timeout: 0.1)
         XCTAssertTrue(shortWait)
+        let spawnedPIDs = (try? JSONDecoder().decode([Int32].self, from: Data(contentsOf: pidURL))) ?? []
+        XCTAssertFalse(spawnedPIDs.isEmpty)
 
         let clock = ContinuousClock(), start = clock.now
         let disconnector = Task { @MainActor in
@@ -73,7 +118,15 @@ final class ManagerAndControlTests: XCTestCase {
         XCTAssertLessThan(clock.now - start, .seconds(2))
 
         // Deliberate disconnect must leave state idle even after processExited finishes asynchronously.
-        try? await Task.sleep(for: .milliseconds(80))
+        let exitDeadline = ContinuousClock().now + .seconds(2)
+        while ContinuousClock().now < exitDeadline {
+            let alive = spawnedPIDs.contains { kill($0, 0) == 0 || errno != ESRCH }
+            let cleared = ((try? JSONDecoder().decode([Int32].self, from: Data(contentsOf: pidURL))) ?? []).isEmpty
+            if !alive && cleared { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        await Task.yield()
+        await Task.yield()
         XCTAssertEqual(m.state(of: t), .idle)
 
         m.connectAll(); XCTAssertEqual(m.activeCount, 1)
@@ -82,15 +135,72 @@ final class ManagerAndControlTests: XCTestCase {
     }
 
     func testReconnectAndLiveStderrNotListeningDetection() async throws {
+        let triggerDir = FileManager.default.temporaryDirectory.appendingPathComponent("lt-trig-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: triggerDir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: triggerDir) }
+        let emitFile = triggerDir.appendingPathComponent("emit")
+        let exitFile = triggerDir.appendingPathComponent("exit")
+        let runsFile = triggerDir.appendingPathComponent("runs")
+
         let script = """
-        #!/bin/sh
-        port=""; prev=""
-        for arg in "$@"; do
-          if [ "$prev" = "-L" ]; then rest="${arg#127.0.0.1:}"; port="${rest%%:*}"; break; fi
-          prev="$arg"
-        done
-        (sleep 0.35; echo "channel 0: open failed: connect failed: Connection refused" >&2) &
-        exec /usr/bin/nc -l 127.0.0.1 "$port"
+        #!/usr/bin/python3
+        import os, signal, socket, sys
+
+        port = None
+        args = sys.argv[1:]
+        for i, arg in enumerate(args):
+            if arg == "-L" and i + 1 < len(args):
+                port = int(args[i + 1].split(":")[1])
+                break
+        if port is None:
+            sys.exit(2)
+
+        emit_file = r"\(emitFile.path)"
+        exit_file = r"\(exitFile.path)"
+        runs_file = r"\(runsFile.path)"
+
+        with open(runs_file, "a") as f:
+            f.write("run\\n")
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(8)
+        srv.settimeout(0.02)
+
+        conns = []
+        emitted = False
+        running = True
+
+        def stop(_signum, _frame):
+            global running
+            running = False
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+
+        while running:
+            if not emitted and os.path.exists(emit_file):
+                sys.stderr.write("channel 0: open failed: connect failed: Connection refused\\n")
+                sys.stderr.flush()
+                emitted = True
+            if os.path.exists(exit_file):
+                break
+            try:
+                c, _ = srv.accept()
+                conns.append(c)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+        for c in conns:
+            try:
+                c.close()
+            except OSError:
+                pass
+        srv.close()
+        sys.exit(255 if running else 0)
         """
         let m = try makeLiveManager(sshScript: script)
         let port = freeLocalPort()
@@ -100,29 +210,36 @@ final class ManagerAndControlTests: XCTestCase {
         let settledTimedOut = await m.waitForSettlement(ids: [t.id], timeout: 5.0)
         XCTAssertFalse(settledTimedOut)
         XCTAssertEqual(m.state(of: t), .connected)
+        XCTAssertEqual(m.remoteStatus(of: t), .listening)
         XCTAssertNotNil(m.uptimeSeconds(of: t))
 
+        try Data().write(to: emitFile)
         let deadline1 = ContinuousClock().now + .seconds(2)
         while m.remoteStatus(of: t) != .notListening && ContinuousClock().now < deadline1 {
-            try? await Task.sleep(for: .milliseconds(25))
+            try? await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(m.remoteStatus(of: t), .notListening)
 
-        // Connect and close to make nc exit and trigger auto-reconnect.
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(UInt16(port)).bigEndian; addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
-        close(fd)
-
+        try Data().write(to: exitFile)
         let deadline2 = ContinuousClock().now + .seconds(3)
         while m.state(of: t) != .reconnecting && ContinuousClock().now < deadline2 {
-            try? await Task.sleep(for: .milliseconds(25))
+            try? await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(m.state(of: t), .reconnecting)
-        try? await Task.sleep(for: .milliseconds(1150))
-        XCTAssertNotEqual(m.state(of: t), .connecting)
+
+        // Allow the second run to stay up and verify reconnect never flashes back to .connecting.
+        try? FileManager.default.removeItem(at: emitFile)
+        try? FileManager.default.removeItem(at: exitFile)
+        let deadline3 = ContinuousClock().now + .seconds(4)
+        while ContinuousClock().now < deadline3 {
+            XCTAssertNotEqual(m.state(of: t), .connecting)
+            let runs = ((try? String(contentsOf: runsFile, encoding: .utf8)) ?? "").split(separator: "\n").count
+            if runs >= 2 && m.state(of: t) == .connected { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        let finalRuns = ((try? String(contentsOf: runsFile, encoding: .utf8)) ?? "").split(separator: "\n").count
+        XCTAssertGreaterThanOrEqual(finalRuns, 2)
+        XCTAssertEqual(m.state(of: t), .connected)
     }
 
     // MARK: ControlHandler

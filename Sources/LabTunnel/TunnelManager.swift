@@ -19,7 +19,12 @@ final class TunnelManager {
     }
 
     private(set) var tunnels: [Tunnel] = [] { didSet { notifyWaiters() } }
-    private(set) var states: [UUID: TunnelState] = [:] { didSet { notifyWaiters() } }
+    private(set) var states: [UUID: TunnelState] = [:] {
+        didSet {
+            updateNetworkMonitor()
+            notifyWaiters()
+        }
+    }
     private(set) var localPorts: [UUID: Int] = [:]
     private(set) var remoteStatus: [UUID: RemoteStatus] = [:] { didSet { notifyWaiters() } }
     private(set) var traffic: [UUID: Traffic] = [:]
@@ -31,14 +36,17 @@ final class TunnelManager {
     @ObservationIgnored private var trackedWatchdogPIDs: Set<Int32> = []
     @ObservationIgnored private var trafficMonitor: TrafficMonitor?
     @ObservationIgnored private var trafficMonitorID: UUID?
+    @ObservationIgnored private var popoverVisible = false
     @ObservationIgnored private var pidToTunnel: [Int32: UUID] = [:]
     @ObservationIgnored private var monitorRestartTask: Task<Void, Never>?
     @ObservationIgnored private var waiters: [UUID: (CheckedContinuation<Void, Never>, Task<Void, Never>)] = [:]
     @ObservationIgnored private let storeURL: URL
     @ObservationIgnored private let sshExecutable: URL
     @ObservationIgnored private let pidRegistry: PIDRegistry
+    @ObservationIgnored private let networkMonitoringEnabled: Bool
     @ObservationIgnored private let probeQueue = DispatchQueue(label: "dev.messerschmidt.labtunnel.probe", attributes: .concurrent)
     @ObservationIgnored private let networkQueue = DispatchQueue(label: "dev.messerschmidt.labtunnel.network")
+    @ObservationIgnored private let pathLock = NSLock()
     @ObservationIgnored private nonisolated(unsafe) var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var pathMonitor: NWPathMonitor?
     @ObservationIgnored private nonisolated(unsafe) var pathDebounceWork: DispatchWorkItem?
@@ -50,33 +58,37 @@ final class TunnelManager {
          monitorNetwork: Bool? = nil) {
         self.storeURL = storeURL
         self.sshExecutable = sshExecutable
+        self.networkMonitoringEnabled = monitorNetwork ?? (sshExecutable.path == "/usr/bin/ssh")
         pidRegistry = PIDRegistry(url: storeURL.deletingLastPathComponent().appendingPathComponent("ssh-pids.json"))
         load()
         pidRegistry.reapOrphans()
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in Task { @MainActor in self?.restartAfterNetworkRecovery() } }
-
-        if monitorNetwork ?? (sshExecutable.path == "/usr/bin/ssh") {
-            let monitor = NWPathMonitor()
-            monitor.pathUpdateHandler = { [weak self] path in
-                guard let self else { return }
-                self.pathDebounceWork?.cancel()
-                let item = DispatchWorkItem { [weak self] in
-                    Task { @MainActor [weak self] in self?.handleNetworkPathChange(path) }
-                }
-                self.pathDebounceWork = item
-                self.networkQueue.asyncAfter(deadline: .now() + .milliseconds(500), execute: item)
-            }
-            monitor.start(queue: networkQueue)
-            pathMonitor = monitor
-        }
     }
 
     deinit {
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
-        pathDebounceWork?.cancel()
+        pathLock.withLock {
+            pathDebounceWork?.cancel()
+            pathDebounceWork = nil
+        }
         pathMonitor?.cancel()
+    }
+
+    var isNetworkMonitorActive: Bool { pathMonitor != nil }
+
+    func setPopoverVisible(_ visible: Bool) {
+        guard popoverVisible != visible else { return }
+        popoverVisible = visible
+        guard let oldMonitor = trafficMonitor else { return }
+        // Pause rates before restarting nettop so cumulative kernel counters are never double-counted.
+        pauseTrafficRates()
+        trafficMonitor = nil
+        trafficMonitorID = nil
+        untrackWatchdog(pid: oldMonitor.processIdentifier)
+        oldMonitor.stop()
+        ensureTrafficMonitorRunning()
     }
 
     nonisolated static var defaultStoreURL: URL {
@@ -129,6 +141,7 @@ final class TunnelManager {
             return
         }
         let old = tunnels[index]
+        guard old != tunnel else { return }
         let restart = !old.sameConnection(as: tunnel)
         let wasActive = state(of: old).isActive
         if restart { disconnect(old) }
@@ -200,10 +213,18 @@ final class TunnelManager {
         }
         runtime.removeAll()
 
-        running.forEach { if $0.isRunning { $0.terminate() } }
-        let deadline = Date().addingTimeInterval(2.0)
-        while running.contains(where: \.isRunning) && Date() < deadline { usleep(20_000) }
-        for proc in running where proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+        running = running.filter(\.isRunning)
+        running.forEach { $0.terminate() }
+        if !running.isEmpty {
+            let deadline = Date().addingTimeInterval(2.0)
+            let backoffMicros: [useconds_t] = [5_000, 15_000, 40_000]
+            var step = 0
+            while running.contains(where: \.isRunning) && Date() < deadline {
+                usleep(backoffMicros[min(step, backoffMicros.count - 1)])
+                step += 1
+            }
+            for proc in running where proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+        }
 
         pidRegistry.clear()
         traffic.removeAll()
@@ -267,11 +288,15 @@ final class TunnelManager {
         return (settled, remoteDone)
     }
 
-    private func waitForStateChange(until deadline: ContinuousClock.Instant, clock: ContinuousClock) async {
+    func waitForStateChange(until deadline: ContinuousClock.Instant, clock: ContinuousClock) async {
         guard !Task.isCancelled else { return }
         let id = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                guard !Task.isCancelled else {
+                    cont.resume()
+                    return
+                }
                 let sleepTask = Task { @MainActor [weak self] in
                     try? await clock.sleep(until: deadline, tolerance: nil)
                     self?.wakeWaiter(id)
@@ -289,7 +314,10 @@ final class TunnelManager {
         cont.resume()
     }
 
-    private func notifyWaiters() { Array(waiters.keys).forEach(wakeWaiter) }
+    private func notifyWaiters() {
+        guard !waiters.isEmpty else { return }
+        Array(waiters.keys).forEach(wakeWaiter)
+    }
 
     // MARK: Process lifecycle
 
@@ -410,10 +438,13 @@ final class TunnelManager {
     private func ensureTrafficMonitorRunning() {
         guard !pidToTunnel.isEmpty, trafficMonitor == nil else { return }
         let monitorID = UUID()
+        let interval = popoverVisible ? 1 : 5
+        let processName = sshExecutable.path == "/usr/bin/ssh" ? "ssh" : nil
         guard let monitor = TrafficMonitor(
-            onSamples: { [weak self] batch in
-                let now = ProcessInfo.processInfo.systemUptime
-                Task { @MainActor in self?.handleTrafficSamples(batch, monotonicSeconds: now) }
+            sampleIntervalSeconds: interval,
+            processName: processName,
+            onSamples: { [weak self] batch, now in
+                Task { @MainActor in self?.handleTrafficSamples(batch, id: monitorID, monotonicSeconds: now) }
             },
             onUnexpectedExit: { [weak self] in Task { @MainActor in self?.handleTrafficMonitorExit(id: monitorID) } }
         ) else { return }
@@ -421,6 +452,13 @@ final class TunnelManager {
         trafficMonitorID = monitorID
         trackWatchdog(pid: monitor.processIdentifier)
         pidToTunnel.keys.forEach(monitor.track)
+    }
+
+    private func pauseTrafficRates() {
+        for id in Set(pidToTunnel.values) {
+            runtime[id]?.counter.pauseRates()
+            if let next = runtime[id]?.counter.current, traffic[id] != next { traffic[id] = next }
+        }
     }
 
     private func stopTrafficMonitoring(id: UUID) {
@@ -442,13 +480,14 @@ final class TunnelManager {
         }
     }
 
-    private func handleTrafficSamples(_ batch: [Int32: (up: Int, down: Int)], monotonicSeconds: TimeInterval) {
-        guard trafficMonitor != nil else { return }
+    private func handleTrafficSamples(_ batch: [Int32: TrafficSample], id monitorID: UUID, monotonicSeconds: TimeInterval) {
+        guard trafficMonitorID == monitorID, trafficMonitor != nil else { return }
         for (pid, sample) in batch {
-            guard let id = pidToTunnel[pid] else { continue }
-            let previousDown = runtime[id]?.counter.current.down ?? 0
-            runtime[id, default: Runtime()].counter.sample(up: sample.up, down: sample.down, at: monotonicSeconds)
-            let next = runtime[id]!.counter.current
+            guard let id = pidToTunnel[pid], var rt = runtime[id] else { continue }
+            let previousDown = rt.counter.current.down
+            rt.counter.sample(up: sample.up, down: sample.down, at: monotonicSeconds, previousTime: sample.previousTime)
+            runtime[id] = rt
+            let next = rt.counter.current
             if traffic[id] != next { traffic[id] = next }
             if remoteStatus[id] == .notListening && next.down > previousDown { remoteStatus[id] = .listening }
         }
@@ -460,10 +499,7 @@ final class TunnelManager {
         trafficMonitorID = nil
         untrackWatchdog(pid: exited.processIdentifier)
         guard !pidToTunnel.isEmpty else { return }
-        for id in Set(pidToTunnel.values) {
-            runtime[id]?.counter.pauseRates()
-            if let next = runtime[id]?.counter.current, traffic[id] != next { traffic[id] = next }
-        }
+        pauseTrafficRates()
         monitorRestartTask?.cancel()
         monitorRestartTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
@@ -485,9 +521,14 @@ final class TunnelManager {
         let clock = ContinuousClock(), deadline = clock.now + .seconds(12)
         var step = 0
 
+        let queue = probeQueue
         while true {
             guard !Task.isCancelled, runtime[id]?.process === process else { return }
-            if isProcessListening(pid: pid, port: port) {
+            let listening = await withCheckedContinuation { cont in
+                queue.async { cont.resume(returning: isProcessListening(pid: pid, port: port)) }
+            }
+            guard !Task.isCancelled, runtime[id]?.process === process else { return }
+            if listening {
                 runtime[id]?.waitTask = nil
                 states[id] = .connected
                 connectedSince[id] = Date()
@@ -560,6 +601,43 @@ final class TunnelManager {
         runtime[id]?.attempts = 0
         runtime[id]?.retryTask?.cancel()
         runtime[id]?.retryTask = nil
+    }
+
+    private func updateNetworkMonitor() {
+        guard networkMonitoringEnabled else { return }
+        if states.values.contains(where: \.isActive) {
+            guard pathMonitor == nil else { return }
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+                guard let self, let monitor else { return }
+                let item = DispatchWorkItem { [weak self, weak monitor] in
+                    Task { @MainActor [weak self, weak monitor] in
+                        guard let self, let monitor, self.pathMonitor === monitor else { return }
+                        self.handleNetworkPathChange(path)
+                    }
+                }
+                self.pathLock.withLock {
+                    self.pathDebounceWork?.cancel()
+                    self.pathDebounceWork = item
+                }
+                self.networkQueue.asyncAfter(deadline: .now() + .milliseconds(500), execute: item)
+            }
+            monitor.start(queue: networkQueue)
+            pathMonitor = monitor
+        } else {
+            cancelNetworkMonitor()
+        }
+    }
+
+    private func cancelNetworkMonitor() {
+        pathLock.withLock {
+            pathDebounceWork?.cancel()
+            pathDebounceWork = nil
+        }
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        lastPathStatus = nil
+        lastInterfaceType = nil
     }
 
     private func handleNetworkPathChange(_ path: NWPath) {

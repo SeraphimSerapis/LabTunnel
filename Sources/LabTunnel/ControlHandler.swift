@@ -167,7 +167,12 @@ struct ControlHandler {
             activeLocalPort: state.isActive ? port : nil,
             url: state == .connected ? tunnel.url(localPort: port)?.absoluteString : nil,
             remote: manager.remoteStatus(of: tunnel).rawValue,
-            traffic: TrafficStatus(up: traffic.up, down: traffic.down, upRate: traffic.upRate, downRate: traffic.downRate),
+            traffic: TrafficStatus(
+                up: max(0, traffic.up),
+                down: max(0, traffic.down),
+                upRate: traffic.upRate.isFinite ? max(0, traffic.upRate) : 0,
+                downRate: traffic.downRate.isFinite ? max(0, traffic.downRate) : 0
+            ),
             remoteHost: tunnel.remoteHost == "127.0.0.1" ? nil : tunnel.remoteHost,
             uptimeSeconds: manager.uptimeSeconds(of: tunnel)
         )

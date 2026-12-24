@@ -14,18 +14,16 @@ enum LabTunnelMain {
     }
 }
 
-@MainActor @Observable final class PopoverModel { var openCount = 0 }
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var manager: TunnelManager!
     private var statusItem: NSStatusItem!
     private var popover: NSPopover?
-    private let popoverModel = PopoverModel()
     private var instanceLock: InstanceLock?
     private var signalSources: [DispatchSourceSignal] = []
     private var controlServer: ControlServer?
     private var resignObserver: NSObjectProtocol?
+    private var resignCloseTask: Task<Void, Never>?
     private var outsideClickMonitor: Any?
     private var escapeMonitor: Any?
     private var isEditing = false
@@ -56,10 +54,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.popover?.isShown == true else { return }
-                Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.resignCloseTask?.cancel()
+                self.resignCloseTask = nil
+                guard self.popover?.isShown == true else { return }
+                self.resignCloseTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(400))
-                    if let self, self.popover?.isShown == true, !NSApp.isActive { self.popover?.performClose(nil) }
+                    guard !Task.isCancelled, let self,
+                          self.popover?.isShown == true, !NSApp.isActive else { return }
+                    self.popover?.performClose(nil)
                 }
             }
         }
@@ -91,10 +94,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        resignCloseTask?.cancel()
+        resignCloseTask = nil
         if let resignObserver {
             NotificationCenter.default.removeObserver(resignObserver)
             self.resignObserver = nil
         }
+        removeEventMonitors()
         controlServer?.stop()
         manager?.disconnectAll()
         instanceLock?.release()
@@ -107,11 +113,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func showPopover() {
         guard let button = statusItem.button else { return }
-        popoverModel.openCount += 1
+        resignCloseTask?.cancel()
+        resignCloseTask = nil
         let popover = self.popover ?? {
             let p = NSPopover()
             let hosting = NSHostingController(rootView: MenuContent(
-                manager: manager, popoverModel: popoverModel, onEditingChange: { [weak self] in self?.isEditing = $0 }
+                manager: manager, onEditingChange: { [weak self] in self?.isEditing = $0 }
             ))
             hosting.sizingOptions = [.preferredContentSize]
             p.contentViewController = hosting
@@ -120,6 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self.popover = p
             return p
         }()
+        manager.setPopoverVisible(true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         removeEventMonitors()
 
@@ -139,7 +147,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    func popoverDidClose(_ notification: Notification) { removeEventMonitors() }
+    func popoverDidClose(_ notification: Notification) {
+        if let closing = notification.object as? NSPopover, closing !== popover { return }
+        resignCloseTask?.cancel()
+        resignCloseTask = nil
+        removeEventMonitors()
+        isEditing = false
+        // Let ARC release the popover after AppKit returns from its delegate callback.
+        popover = nil
+        manager.setPopoverVisible(false)
+    }
 
     private func removeEventMonitors() {
         [outsideClickMonitor, escapeMonitor].compactMap { $0 }.forEach(NSEvent.removeMonitor)
