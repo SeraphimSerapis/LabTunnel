@@ -304,7 +304,7 @@ enum CLI {
         guard let appBundle,
               let data = try? Data(contentsOf: appBundle.appendingPathComponent("Contents/Info.plist")),
               let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let version = dict["CFBundleShortVersionString"] as? String, !version.isEmpty else { return "0.1.0" }
+              let version = dict["CFBundleShortVersionString"] as? String, !version.isEmpty else { return "0.2.0" }
         return version
     }
 

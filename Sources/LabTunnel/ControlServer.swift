@@ -30,8 +30,12 @@ final class ControlServer {
             }
         }
         let fd = try UnixSocket.listen(path: socketURL.path)
+        let source = makeAcceptSource(fd: fd, queue: controlQueue)
+        source.resume()
+        listenSource = source
+    }
 
-        let queue = controlQueue
+    private nonisolated func makeAcceptSource(fd: Int32, queue: DispatchQueue) -> DispatchSourceRead {
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setEventHandler { [weak self] in
             let client = accept(fd, nil, nil)
@@ -44,8 +48,7 @@ final class ControlServer {
             }
         }
         source.setCancelHandler { close(fd) }
-        source.resume()
-        listenSource = source
+        return source
     }
 
     func stop() {
@@ -79,10 +82,14 @@ final class ControlServer {
                 .failure("internal", "Server stopped.")
             }
             let payload = try? JSONEncoder().encode(response)
-            queue.async {
-                defer { close(client) }
-                if let payload { UnixSocket.writeLine(client, payload) }
-            }
+            Self.replyAndClose(client, payload: payload, on: queue)
+        }
+    }
+
+    private nonisolated static func replyAndClose(_ client: Int32, payload: Data?, on queue: DispatchQueue) {
+        queue.async {
+            defer { close(client) }
+            if let payload { UnixSocket.writeLine(client, payload) }
         }
     }
 

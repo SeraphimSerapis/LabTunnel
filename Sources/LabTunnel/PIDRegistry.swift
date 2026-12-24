@@ -94,8 +94,12 @@ struct PIDRegistry {
     }
 
     static func executablePath(of pid: Int32) -> String? {
-        var buffer = [CChar](repeating: 0, count: 4096)
-        return proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : nil
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let length = Int(proc_pidpath(pid, &buffer, UInt32(buffer.count)))
+        guard length > 0 else { return nil }
+        let count = min(length, buffer.count)
+        let end = buffer[..<count].firstIndex(of: 0) ?? count
+        return String(decoding: buffer[..<end], as: UTF8.self)
     }
 
     private func readState() -> StoredState {

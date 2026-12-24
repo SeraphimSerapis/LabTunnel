@@ -4,7 +4,6 @@
 
 <p align="center">
   <a href="https://github.com/SeraphimSerapis/LabTunnel/releases/latest"><img src="https://img.shields.io/github/v/release/SeraphimSerapis/LabTunnel" alt="Latest release"></a>
-  <a href="https://github.com/SeraphimSerapis/LabTunnel/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20silicon-black?logo=apple" alt="macOS 14+ on Apple silicon">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
@@ -30,7 +29,7 @@ LabTunnel is a macOS menu bar app that forwards ports on an SSH host to `127.0.0
 
 - Mac with Apple silicon running macOS 14 Sonoma or later.
 - Non-interactive SSH auth (`BatchMode=yes`): use SSH keys or `ssh-agent`, and run `ssh <host>` once in Terminal to accept host keys.
-- Xcode 15+ or Command Line Tools if building from source.
+- Xcode 16+ (Swift 6) or Command Line Tools if building from source.
 
 ## Install from source & uninstall
 
@@ -120,9 +119,10 @@ State lives in `~/Library/Application Support/LabTunnel/` (`0700`): `tunnels.jso
 ## Development
 
 ```sh
-swift build                   # debug build
-swift test                    # unit and integration tests (offline)
-./scripts/build-app.sh        # assemble and sign build/LabTunnel.app
+git config core.hooksPath .githooks  # run local pre-commit checks (swift test + ad-hoc build)
+swift build                          # debug build
+swift test                           # unit and integration tests (offline)
+./scripts/build-app.sh               # assemble and sign build/LabTunnel.app
 ```
 
 | Path | Contents |
