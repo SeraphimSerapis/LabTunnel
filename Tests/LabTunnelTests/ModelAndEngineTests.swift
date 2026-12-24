@@ -334,10 +334,15 @@ final class ModelAndEngineTests: XCTestCase {
         p.arguments = ["-c", "i=0; while [ $i -lt 3000 ]; do echo \"ch $i: open failed\" >&2; i=$((i+1)); done; echo 'last line' >&2"]
         p.standardOutput = FileHandle.nullDevice; p.standardError = tail.pipe
         let exp = expectation(description: "chatty exits")
-        var out = ""
-        p.terminationHandler = { _ in out = tail.text(); exp.fulfill() }
+        let out = Locked("")
+        p.terminationHandler = { _ in
+            let text = tail.text()
+            out.withValue { $0 = text }
+            exp.fulfill()
+        }
         try p.run(); wait(for: [exp], timeout: 10)
-        XCTAssertTrue(out.hasSuffix("last line\n")); XCTAssertLessThanOrEqual(out.utf8.count, 1024)
+        let output = out.withValue { $0 }
+        XCTAssertTrue(output.hasSuffix("last line\n")); XCTAssertLessThanOrEqual(output.utf8.count, 1024)
 
         let lines = Locked([String]())
         let tail2 = OutputTail(limit: 12) { line in lines.withValue { $0.append(line) } }
@@ -470,8 +475,9 @@ final class ModelAndEngineTests: XCTestCase {
         XCTAssertNil(UnixSocket.readLine(fds[0])); close(fds[0]); close(fds[1])
 
         XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
-        DispatchQueue.global().async { UnixSocket.writeLine(fds[1], Data(repeating: 65, count: 200)); close(fds[1]) }
-        XCTAssertNil(UnixSocket.readLine(fds[0], maxBytes: 100)); close(fds[0])
+        let (r4, w4) = (fds[0], fds[1])
+        DispatchQueue.global().async { UnixSocket.writeLine(w4, Data(repeating: 65, count: 200)); close(w4) }
+        XCTAssertNil(UnixSocket.readLine(r4, maxBytes: 100)); close(r4)
 
         let lockDir = FileManager.default.temporaryDirectory.appendingPathComponent("lt-lock-\(UUID())")
         let lockURL = lockDir.appendingPathComponent("nested/instance.lock")

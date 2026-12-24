@@ -13,7 +13,7 @@ final class CLITests: XCTestCase {
         return (r, o)
     }
 
-    private func status(
+    private static func status(
         id: String = "11111111-1111-1111-1111-111111111111", name: String = "web",
         scheme: String = "http", state: String = "connected", error: String? = nil,
         remote: String = "listening", url: String? = "http://127.0.0.1:3000"
@@ -134,19 +134,19 @@ final class CLITests: XCTestCase {
         let server1 = try MockControlServer { req in
             cmds.withValue { $0.append(req.command) }
             switch req.command {
-            case "wait": return ControlResponse(ok: true, tunnels: [self.status()])
+            case "wait": return ControlResponse(ok: true, tunnels: [Self.status()])
             default: return .failure("internal", "unexpected \(req.command)")
             }
         }
         defer { server1.stop() }
-        let (wRes, wTimedOut) = try CLI.waitForConnections(ControlResponse(ok: true, tunnels: [status(state: "connecting", url: nil)]),
+        let (wRes, wTimedOut) = try CLI.waitForConnections(ControlResponse(ok: true, tunnels: [Self.status(state: "connecting", url: nil)]),
                                                            options: Options(timeout: 5), client: ControlClient(socketURL: server1.socketURL))
         XCTAssertFalse(wTimedOut); XCTAssertEqual(wRes.tunnels.first?.state, "connected"); XCTAssertEqual(cmds.withValue { $0 }, ["wait"])
 
         // waitForConnections must clamp extreme/non-finite timeouts instead of trapping Int(ceil(...)).
         for rawTimeout in [Double.nan, .infinity, -.infinity, 1e300, -5.0] {
             let (clampedRes, clampedTimedOut) = try CLI.waitForConnections(
-                ControlResponse(ok: true, tunnels: [status(state: "connecting", url: nil)]),
+                ControlResponse(ok: true, tunnels: [Self.status(state: "connecting", url: nil)]),
                 options: Options(timeout: rawTimeout),
                 client: ControlClient(socketURL: server1.socketURL)
             )
@@ -156,10 +156,10 @@ final class CLITests: XCTestCase {
 
         let legacyServer = try MockControlServer { req in
             req.command == "wait" ? .failure("usage", "Unknown command 'wait'.")
-                : ControlResponse(ok: true, tunnels: [self.status(state: "connected", remote: "unknown")])
+                : ControlResponse(ok: true, tunnels: [Self.status(state: "connected", remote: "unknown")])
         }
         defer { legacyServer.stop() }
-        let (legRes, legTimeout) = try CLI.waitForConnections(ControlResponse(ok: true, tunnels: [status(state: "connecting", url: nil)]),
+        let (legRes, legTimeout) = try CLI.waitForConnections(ControlResponse(ok: true, tunnels: [Self.status(state: "connecting", url: nil)]),
                                                               options: Options(timeout: 0.05), client: ControlClient(socketURL: legacyServer.socketURL))
         XCTAssertFalse(legTimeout); XCTAssertEqual(legRes.tunnels.first?.state, "connected")
 
@@ -174,23 +174,23 @@ final class CLITests: XCTestCase {
         let failServer = try MockControlServer { req in
             switch req.command {
             case "ping": return .success()
-            case "status": return ControlResponse(ok: true, tunnels: [self.status(state: "idle", url: nil)])
-            case "connect": return ControlResponse(ok: true, tunnels: [self.status(state: "connecting", url: nil)])
+            case "status": return ControlResponse(ok: true, tunnels: [Self.status(state: "idle", url: nil)])
+            case "connect": return ControlResponse(ok: true, tunnels: [Self.status(state: "connecting", url: nil)])
             case "wait":
                 return failMode.withValue { mode in
                     if mode == "timeout" {
-                        return ControlResponse(ok: true, error: "Timed out", code: "timeout", tunnels: [self.status(state: "connecting", url: nil)])
+                        return ControlResponse(ok: true, error: "Timed out", code: "timeout", tunnels: [Self.status(state: "connecting", url: nil)])
                     } else if mode == "ok" {
-                        return ControlResponse(ok: true, tunnels: [self.status()])
+                        return ControlResponse(ok: true, tunnels: [Self.status()])
                     } else if mode == "tcp" {
-                        return ControlResponse(ok: true, tunnels: [self.status(name: "db", scheme: "tcp", state: "connected", url: nil)])
+                        return ControlResponse(ok: true, tunnels: [Self.status(name: "db", scheme: "tcp", state: "connected", url: nil)])
                     } else {
-                        return ControlResponse(ok: true, tunnels: [self.status(state: "failed", error: "Permission denied", url: nil)])
+                        return ControlResponse(ok: true, tunnels: [Self.status(state: "failed", error: "Permission denied", url: nil)])
                     }
                 }
-            case "recheck": return ControlResponse(ok: true, tunnels: [self.status(state: "connected", remote: "unknown")])
+            case "recheck": return ControlResponse(ok: true, tunnels: [Self.status(state: "connected", remote: "unknown")])
             case "hosts": return ControlResponse(ok: true, hosts: ["homelab"])
-            case "list": return ControlResponse(ok: true, tunnels: [self.status()])
+            case "list": return ControlResponse(ok: true, tunnels: [Self.status()])
             case "version": return ControlResponse(ok: true, version: "1.4.2")
             default: return .failure("usage", "unknown")
             }
@@ -242,8 +242,8 @@ final class CLITests: XCTestCase {
         let dupServer = try MockControlServer { req in
             switch req.command {
             case "ping": return .success()
-            case "recheck": return ControlResponse(ok: true, tunnels: [self.status(state: "connected", remote: "unknown")])
-            case "wait": return ControlResponse(ok: true, tunnels: [self.status(remote: "listening"), self.status(remote: "notListening")])
+            case "recheck": return ControlResponse(ok: true, tunnels: [Self.status(state: "connected", remote: "unknown")])
+            case "wait": return ControlResponse(ok: true, tunnels: [Self.status(remote: "listening"), Self.status(remote: "notListening")])
             default: return .failure("usage", "unexpected")
             }
         }

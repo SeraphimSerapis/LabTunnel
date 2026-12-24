@@ -64,7 +64,7 @@ func makeIPv6Listener(address: in6_addr) -> (fd: Int32, port: Int) {
     return (fd, Int(UInt16(bigEndian: addr.sin6_port)))
 }
 
-func serveOnce(_ listener: Int32, _ behavior: @escaping (Int32) -> Void) {
+func serveOnce(_ listener: Int32, _ behavior: @escaping @Sendable (Int32) -> Void) {
     DispatchQueue.global().async {
         let client = accept(listener, nil, nil)
         if client >= 0 { behavior(client) }

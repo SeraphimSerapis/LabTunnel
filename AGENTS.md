@@ -1,8 +1,10 @@
 # AGENTS.md
 
-LabTunnel is a macOS 14+ menu bar app in Swift (AppKit and SwiftUI) that manages one `ssh -L` process per saved tunnel, paired with a `labtunnel` CLI over a Unix socket.
+LabTunnel is a macOS 14+ menu bar app in Swift 6 (AppKit and SwiftUI) that manages one `ssh -L` process per saved tunnel, paired with a `labtunnel` CLI over a Unix socket.
 
 ## Verify
+
+Checks run locally via `.githooks/pre-commit` (`git config core.hooksPath .githooks`), which runs `swift test` and `SIGN_IDENTITY=- ./scripts/build-app.sh`.
 
 - `swift test` runs all offline tests.
 - `./scripts/build-app.sh` assembles and signs `build/LabTunnel.app`. Run it after changing `scripts/`, `Resources/`, `Package.swift`, or `skills/`.

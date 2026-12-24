@@ -10,12 +10,15 @@ Bug reports, fixes, and small features are welcome.
 
 ## Development setup
 
-Requires Apple silicon on macOS 14+ and Xcode 15+ (or Command Line Tools). Read [AGENTS.md](AGENTS.md) for isolated dev runs, verification commands, and invariants before modifying code.
+Requires Apple silicon on macOS 14+ and Xcode 16+ (Swift 6, or Command Line Tools). Checks run locally via a git `pre-commit` hook rather than GitHub Actions; enable it once per clone:
 
 ```sh
+git config core.hooksPath .githooks
 swift build && swift test
 ./scripts/build-app.sh
 ```
+
+Read [AGENTS.md](AGENTS.md) for isolated dev runs, verification commands, and invariants before modifying code.
 
 ## Pull requests
 
