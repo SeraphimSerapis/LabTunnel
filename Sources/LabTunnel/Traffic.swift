@@ -60,17 +60,12 @@ struct TrafficCounter {
 }
 
 enum TrafficFormat {
-    static func bytes(_ count: Int) -> String { ByteFormat.bytes(max(0, count)) }
-
-    private static func clampedRate(_ rate: Double) -> Int {
-        guard rate.isFinite, rate > 0 else { return 0 }
-        return Int(min(rate, Double(Int.max / 2)))
-    }
+    static func bytes(_ count: Int) -> String { ByteFormat.bytes(count) }
 
     static func summary(_ traffic: Traffic) -> String {
         var text = "↑ \(bytes(traffic.up))  ↓ \(bytes(traffic.down))"
-        let upRate = clampedRate(traffic.upRate)
-        let downRate = clampedRate(traffic.downRate)
+        let upRate = ByteFormat.clampedRate(traffic.upRate)
+        let downRate = ByteFormat.clampedRate(traffic.downRate)
         if upRate >= 1 || downRate >= 1 {
             text += " · ↑ \(bytes(upRate))/s  ↓ \(bytes(downRate))/s"
         }

@@ -258,7 +258,7 @@ final class CLITests: XCTestCase {
     @MainActor
     func testCosmeticUpdateSucceedsAndReconnectFailureReturnsExit5() async throws {
         let socket = shortSocketURL("lt-cli")
-        let manager = TunnelManager(storeURL: temporaryStoreURL(), sshExecutable: try makeFakeSSH(), monitorNetwork: false)
+        let manager = TunnelManager(storeURL: temporaryStoreURL(owner: self), sshExecutable: try makeFakeSSH(owner: self), monitorNetwork: false)
         let server = ControlServer(manager: manager, socketURL: socket)
         try server.start()
         defer { server.stop(); manager.disconnectAll() }
