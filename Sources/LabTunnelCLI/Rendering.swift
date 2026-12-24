@@ -55,9 +55,10 @@ enum Rendering {
         guard !tunnels.isEmpty else { return "No tunnels." }
         let header = ["NAME", "TARGET", "LOCAL", "TYPE", "GROUP", "STATE"]
         let rows = tunnels.map { [$0.name, remoteTarget($0), local($0), $0.scheme, $0.group.isEmpty ? "-" : $0.group, stateText($0)] }
-        let widths = header.indices.map { col in ([header] + rows).map { $0[col].count }.max()! }
-        return ([header] + rows).map { row in
-            zip(row, widths).map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }
+        let allRows = [header] + rows
+        let widths = header.indices.map { col in allRows.map { $0[col].count }.max() ?? 0 }
+        return allRows.map { row in
+            zip(row, widths).map { cell, width in cell + String(repeating: " ", count: max(0, width - cell.count)) }
                 .joined(separator: "  ").trimmingCharacters(in: .whitespaces)
         }.joined(separator: "\n")
     }
@@ -72,9 +73,11 @@ enum Rendering {
         if t.state == "connected" {
             lines.append("remote:    \(t.remote)")
             if let uptimeSeconds = t.uptimeSeconds { lines.append("uptime:    \(uptime(uptimeSeconds))") }
-            let rate = t.traffic.upRate >= 1 || t.traffic.downRate >= 1
-            let up = rate ? "\(bytes(t.traffic.up)) (\(bytes(Int(t.traffic.upRate)))/s)" : bytes(t.traffic.up)
-            let down = rate ? "\(bytes(t.traffic.down)) (\(bytes(Int(t.traffic.downRate)))/s)" : bytes(t.traffic.down)
+            let upRate = ByteFormat.clampedRate(t.traffic.upRate)
+            let downRate = ByteFormat.clampedRate(t.traffic.downRate)
+            let rate = upRate >= 1 || downRate >= 1
+            let up = rate ? "\(bytes(t.traffic.up)) (\(bytes(upRate))/s)" : bytes(t.traffic.up)
+            let down = rate ? "\(bytes(t.traffic.down)) (\(bytes(downRate))/s)" : bytes(t.traffic.down)
             lines.append("traffic:   up \(up), down \(down)")
         }
         return lines.joined(separator: "\n")

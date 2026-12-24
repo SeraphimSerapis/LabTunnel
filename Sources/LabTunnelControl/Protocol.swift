@@ -65,6 +65,16 @@ public struct TrafficStatus: Codable, Equatable, Sendable {
         self.upRate = upRate
         self.downRate = downRate
     }
+
+    private enum CodingKeys: String, CodingKey { case up, down, upRate, downRate }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(up, forKey: .up)
+        try c.encode(down, forKey: .down)
+        try c.encode(upRate.isFinite ? upRate : 0, forKey: .upRate)
+        try c.encode(downRate.isFinite ? downRate : 0, forKey: .downRate)
+    }
 }
 
 public struct TunnelStatus: Codable, Equatable, Sendable {
@@ -169,6 +179,12 @@ public enum ByteFormat {
     }()
 
     public static func bytes(_ count: Int) -> String {
-        count < 1024 ? "\(count) B" : lock.withLock { formatter.string(fromByteCount: Int64(count)) }
+        let clamped = max(0, count)
+        return clamped < 1024 ? "\(clamped) B" : lock.withLock { formatter.string(fromByteCount: Int64(clamped)) }
+    }
+
+    public static func clampedRate(_ rate: Double) -> Int {
+        guard rate.isFinite, rate > 0 else { return 0 }
+        return Int(min(rate, Double(Int.max / 2)))
     }
 }
